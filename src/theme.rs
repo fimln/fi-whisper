@@ -168,8 +168,10 @@ pub const DANGER: Color32 = Color32::from_rgb(0xEF, 0x44, 0x44);
 pub const SUCCESS: Color32 = Color32::from_rgb(0x10, 0xB9, 0x81);
 /// Peringatan memakai amber terang agar beda dari aksi utama tetapi tetap dalam palet.
 pub const WARN: Color32 = ACCENT_HOVER;
-/// Warna pil tautan beranda, dibedakan dari amber (GitHub) dan hijau (status).
+/// Warna pil tautan beranda, dibedakan dari versi (indigo) dan hijau (status).
 pub const LINK_HOME: Color32 = Color32::from_rgb(0x38, 0xBD, 0xF8);
+/// Warna pil tautan versi/GitHub di header: indigo lembut untuk rilis stabil.
+pub const LINK_VERSION: Color32 = Color32::from_rgb(0x81, 0x8C, 0xF8);
 
 /// Logo 128×128 RGBA (dibuat oleh `cargo xtask make-logo`).
 pub const LOGO_SIZE: usize = 128;

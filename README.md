@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/100%25-Rust-B7410E?style=flat-square&logo=rust&logoColor=white&labelColor=555555" alt="100% Rust">
   <img src="https://img.shields.io/badge/Windows-CUDA-76B900?style=flat-square&labelColor=555555" alt="Windows, CUDA">
   <img src="https://img.shields.io/badge/license-MIT-555555?style=flat-square&labelColor=555555" alt="License MIT">
-  <img src="https://img.shields.io/badge/status-early%20alpha-D4A72C?style=flat-square&labelColor=555555" alt="Status early alpha">
+  <img src="https://img.shields.io/badge/version-v1.0.0-818CF8?style=flat-square&labelColor=555555" alt="Version v1.0.0">
 </p>
 
 <p align="center">Automatic Speech Recognition (ASR) software for Windows. Run locally without internet, or use Google Chirp and DeepSeek ASR. Built with Rust. Because your rambling is your business, i give you zero telemetry.</p>

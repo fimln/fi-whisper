@@ -66,6 +66,8 @@ struct App {
     form_changed: Option<std::time::Instant>,
     /// Tinggi alami isi kartu per baris/kolom dari frame sebelumnya, agar kartu sebaris sama tinggi.
     rows: [[f32; 2]; 2],
+    /// Tampilkan scrollbar bodi hanya bila tinggi isi melampaui batas layar/viewport.
+    body_overflows: bool,
 }
 
 impl App {
@@ -190,6 +192,7 @@ impl App {
             copy_flash: None,
             form_changed: None,
             rows: [[0.0; 2]; 2],
+            body_overflows: false,
         };
         match hotkeys {
             Ok(mut h) => {
@@ -371,6 +374,12 @@ impl App {
             .show(root, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt(("body", self.settings_open))
+                    // Sembunyikan scrollbar saat tinggi jendela masih menyesuaikan isi agar tidak berkedip.
+                    .scroll_bar_visibility(if self.body_overflows {
+                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+                    } else {
+                        egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+                    })
                     .show(ui, |ui| {
                         egui::Frame::new()
                             .inner_margin(egui::Margin::same(16))
@@ -390,41 +399,50 @@ impl App {
                     })
             });
         let viewport = root.ctx().content_rect();
-        if !root
-            .input(|i| i.viewport().maximized == Some(true) || i.viewport().minimized == Some(true))
-        {
-            let scroll = body.inner;
-            // Ukur seluruh isi meski terpotong, lalu bulatkan sekali ke piksel fisik.
-            let scale = root.ctx().pixels_per_point();
-            let height = scroll.inner_rect.top() - viewport.top() + scroll.content_size.y;
-            let height = (height * scale).round() / scale;
+        let scroll = body.inner;
+        let scale = root.ctx().pixels_per_point();
+        // Ukur seluruh isi meski terpotong, lalu bulatkan sekali ke piksel fisik.
+        let height = scroll.inner_rect.top() - viewport.top() + scroll.content_size.y;
+        let height = (height * scale).round() / scale;
+        let (maximized, minimized) = root.input(|i| {
+            (
+                i.viewport().maximized == Some(true),
+                i.viewport().minimized == Some(true),
+            )
+        });
+        let mut overflows = false;
+        if maximized {
+            overflows = (height - viewport.height()) * scale >= 0.75;
+        } else if !minimized && ((height - viewport.height()) * scale).abs() >= 0.75 {
+            let work = windows::monitor_work_area(self.window.hwnd.load(Ordering::SeqCst));
+            let limit = work.map_or(height, |area| (area.bottom - area.top) as f32 / scale);
+            overflows = (height - limit) * scale >= 0.75;
+            let height = height.min(limit);
             if ((height - viewport.height()) * scale).abs() >= 0.75 {
-                let work = windows::monitor_work_area(self.window.hwnd.load(Ordering::SeqCst));
-                let limit = work.map_or(height, |area| (area.bottom - area.top) as f32 / scale);
-                let height = height.min(limit);
-                if ((height - viewport.height()) * scale).abs() >= 0.75 {
-                    if let (Some(area), Some(outer)) =
-                        (work, root.input(|i| i.viewport().outer_rect))
-                        && let Some(new_top) = clamped_window_top(
-                            outer.top(),
-                            height,
-                            area.top as f32 / scale,
-                            area.bottom as f32 / scale,
-                        )
-                    {
-                        root.ctx()
-                            .send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
-                                outer.left(),
-                                new_top,
-                            )));
-                    }
+                if let (Some(area), Some(outer)) = (work, root.input(|i| i.viewport().outer_rect))
+                    && let Some(new_top) = clamped_window_top(
+                        outer.top(),
+                        height,
+                        area.top as f32 / scale,
+                        area.bottom as f32 / scale,
+                    )
+                {
                     root.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(
-                            viewport.width(),
-                            height,
+                        .send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                            outer.left(),
+                            new_top,
                         )));
                 }
+                root.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(
+                        viewport.width(),
+                        height,
+                    )));
             }
+        }
+        if overflows != self.body_overflows {
+            self.body_overflows = overflows;
+            root.ctx().request_repaint();
         }
         root.painter().rect_stroke(
             root.ctx().content_rect(),
@@ -476,8 +494,8 @@ impl App {
                 link_badge(
                     ui,
                     &self.icons.github,
-                    Some(concat!("v", env!("CARGO_PKG_VERSION"))),
-                    ACCENT,
+                    Some(concat!("v", env!("CARGO_PKG_VERSION_MAJOR"))),
+                    LINK_VERSION,
                     REPO_URL,
                 );
                 let color = phase_color(phase);
