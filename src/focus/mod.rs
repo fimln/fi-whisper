@@ -154,7 +154,6 @@ fn playback_loop<S>(
     let mut generation = 0;
     loop {
         publish(&status);
-        // Lanjutkan fade-out di callback, lalu lepaskan perangkat saat jeda.
         let cmd = if stream.is_some() && status.playback != Playback::Playing {
             match rx.recv_timeout(Duration::from_millis(60)) {
                 Ok(cmd) => cmd,

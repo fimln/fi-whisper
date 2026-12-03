@@ -1,4 +1,3 @@
-//! Google STT V2 dan DeepSeek ASR. Audio, transkrip, dan token hanya berada di RAM.
 use crate::config::{self, DeepSeekConfig, GoogleConfig, Language};
 use googleapis_tonic_google_cloud_speech_v2::google::cloud::speech::v2 as api;
 use serde::{Deserialize, Serialize};
@@ -67,7 +66,7 @@ impl Session {
         F: FnOnce(mpsc::Receiver<Vec<u8>>, Arc<AtomicU64>) -> Fut + Send + 'static,
         Fut: Future<Output = Result<String, String>>,
     {
-        let (audio, rx) = mpsc::channel(AUDIO_BUFFER_CHUNKS); // Tampung hingga 20 detik audio saat transport belum siap.
+        let (audio, rx) = mpsc::channel(AUDIO_BUFFER_CHUNKS);
         let (cancel, mut cancelled) = watch::channel(false);
         let sent = Arc::new(AtomicU64::new(0));
         let thread = std::thread::Builder::new().name("fi-whisper-cloud".into()).spawn(move || {
@@ -81,8 +80,6 @@ impl Session {
                             result.unwrap_or_else(|_| Err("Batas waktu cloud terlampaui.".into())),
                     }
                     });
-                    // Pembacaan ADC yang sedang berjalan tidak bisa dibatalkan oleh Tokio.
-                    // Jangan menahan penutupan sesi sambil menunggu I/O tersebut.
                     runtime.shutdown_background();
                     result
                 }
@@ -139,7 +136,6 @@ async fn token() -> Result<String, String> {
             })
         })
         .ok_or("Lokasi ADC tidak tersedia.")?;
-    // Hanya ADC authorized_user dari gcloud; tidak menjalankan credential process eksternal.
     let bytes = tokio::task::spawn_blocking(move || std::fs::read(path))
         .await
         .map_err(|_| "Pembacaan ADC gagal.")?
@@ -193,7 +189,6 @@ async fn token() -> Result<String, String> {
         .filter(|s| !s.is_empty())
         .ok_or("Token ADC tidak tersedia.")?
         .to_owned();
-    // Sisakan waktu untuk koneksi, sesi 120 detik, dan hasil final.
     if let Some(lifetime) = value["expires_in"]
         .as_u64()
         .and_then(|s| s.checked_sub(180))
@@ -223,7 +218,6 @@ async fn recognize(
     .tls_config(tonic::transport::ClientTlsConfig::new().with_native_roots())
     .map_err(|_| "TLS cloud gagal dibuat.")?
     .connect_timeout(Duration::from_secs(8));
-    // Token baru diperlukan saat RPC dimulai, jadi koneksi TLS bisa dibuka bersamaan.
     let (access, channel) = tokio::try_join!(token(), async {
         endpoint
             .connect()
@@ -290,7 +284,6 @@ async fn recognize(
         while let Some(bytes) = audio.recv().await {
             tokio::time::sleep_until(next).await;
             let len = bytes.len();
-            // Catat konservatif sebelum menyerahkan audio ke transport, termasuk sesi gagal.
             sent.fetch_add(len as u64, Ordering::Relaxed);
             tx.send(api::StreamingRecognizeRequest {
                 recognizer: String::new(),
@@ -298,7 +291,6 @@ async fn recognize(
             })
             .await
             .map_err(|_| "Pengiriman audio terputus.".to_owned())?;
-            // Jadwal tetap mencegah keterlambatan timer menumpuk sepanjang rekaman.
             next += Duration::from_secs_f64(len as f64 / 32000.0);
         }
         drop(tx);
@@ -355,7 +347,6 @@ fn status(s: tonic::Status) -> String {
     if s.code() == tonic::Code::Unauthenticated {
         *TOKEN_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
-    // Detail server bisa berisi data request. Hanya kode aman yang ditampilkan.
     match s.code() {
         tonic::Code::Unauthenticated => "Login diperlukan. Perbarui ADC.",
         tonic::Code::PermissionDenied => "Periksa izin Speech Client, API, dan billing project.",
@@ -441,7 +432,6 @@ async fn recognize_deepseek(
     if pcm.is_empty() {
         return Ok(String::new());
     }
-    // DeepSeek menagih durasi audio per detik (dibulatkan ke atas); catat sebelum kirim.
     sent.store(pcm.len() as u64, Ordering::Relaxed);
     let body = wav_multipart(&pcm);
     drop(pcm);
@@ -586,7 +576,6 @@ mod tests {
 
     #[test]
     fn startup_buffer_preserves_audio_during_auth_and_connect() {
-        // Simulasikan 16 detik audio masuk sebelum transport mulai membacanya.
         let (tx, mut rx) = mpsc::channel(AUDIO_BUFFER_CHUNKS);
         for n in 0..160u16 {
             tx.try_send(vec![(n % 256) as u8; 3200])

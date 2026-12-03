@@ -15,9 +15,6 @@ pub use inference::{AsrInference, Cancelled, TranscribeOptions, TranscribeResult
 pub use mel::load_audio_wav;
 pub use streaming::{StreamingOptions, StreamingState};
 
-/// Select the best available device: CUDA (if `cuda` feature) → Metal (if `metal` feature) → CPU.
-///
-/// Logs the selected device at `info` level and any fallback at `warn` level.
 pub fn best_device() -> candle_core::Device {
     #[cfg(feature = "cuda")]
     {

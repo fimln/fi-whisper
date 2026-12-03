@@ -83,7 +83,6 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     fs::create_dir_all(&output).map_err(|e| format!("gagal membuat {}: {e}", output.display()))?;
 
     let client = http_client()?;
-    // Build CUDA resmi juga mendukung -ng untuk pembanding CPU eksplisit.
     let archive = downloads.join("whisper-cuda-b5454.zip");
     download_verified(&client, RUNTIME_URL, &archive, RUNTIME_SHA256, None)?;
     if !runtime.exists() {
@@ -415,8 +414,6 @@ fn parse_peak_gpu(rows: &[String]) -> (Option<u32>, Option<u32>) {
 }
 
 fn validate_pcm16_wav(audio: &[u8], path: &Path) -> Result<f64, String> {
-    // shortcut: fixtures pinned berupa PCM16 mono 16 kHz dengan header WAV 44 byte;
-    // gunakan parser WAV saat menerima file lain.
     if audio.len() < 44
         || &audio[0..4] != b"RIFF"
         || u16::from_le_bytes([audio[22], audio[23]]) != 1
@@ -477,7 +474,6 @@ fn utc_timestamp() -> String {
     format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}-{millis:03}")
 }
 
-// Algoritma Howard Hinnant untuk konversi hari sejak 1970-01-01 ke tanggal sipil UTC.
 fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     let z = days_since_epoch + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;

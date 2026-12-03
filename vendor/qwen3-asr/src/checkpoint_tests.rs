@@ -89,7 +89,6 @@ fn checkpoint_rejects_existing_writer_and_writable_mapping() {
         .open(&path)
         .unwrap();
     assert!(load_checkpoint(&path, &Device::Cpu).is_err());
-    // SAFETY: this test owns the file and does not mutate it while the view exists.
     let mapping = unsafe { memmap2::MmapMut::map_mut(&writer).unwrap() };
     drop(writer);
     assert!(load_checkpoint(&path, &Device::Cpu).is_err());

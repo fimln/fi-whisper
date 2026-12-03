@@ -48,7 +48,6 @@ fn notice_follows_session_state() {
 fn error_text_stays_inside_the_original_meter_space() {
     use egui::epaint::Shape;
     let mut errors: Vec<_> = ui_messages().iter().map(|&(id, _)| id.to_owned()).collect();
-    // Backend dapat menambahkan path, pesan driver, atau nomor format pada awalan ini.
     for &(prefix, _) in ui_messages() {
         if prefix.ends_with(':')
             || [

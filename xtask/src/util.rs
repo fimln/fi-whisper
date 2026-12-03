@@ -97,7 +97,6 @@ pub fn download_verified(
         return Err(err);
     }
 
-    // Di Windows, fs::rename gagal jika file tujuan sudah ada.
     if dest.exists() {
         fs::remove_file(dest).map_err(|e| format!("gagal menimpa {}: {e}", dest.display()))?;
     }

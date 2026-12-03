@@ -6,25 +6,14 @@ use crate::encoder::EncoderCache;
 use crate::error::AsrError;
 use crate::inference::{AsrInference, AsrInferenceInner, TranscribeResult};
 
-/// Options for streaming transcription.
 #[non_exhaustive]
 pub struct StreamingOptions {
-    /// Force a specific language (e.g. `"english"`). `None` enables auto-detection.
     pub language: Option<String>,
-    /// Audio chunk size in seconds. Default: 2.0.
     pub chunk_size_sec: f32,
-    /// Number of initial chunks before prefix conditioning kicks in. Default: 2.
     pub unfixed_chunk_num: usize,
-    /// Number of tokens to roll back from the end when building prefix. Default: 5.
     pub unfixed_token_num: usize,
-    /// Maximum new tokens per streaming step. Default: 32.
     pub max_new_tokens_streaming: usize,
-    /// Maximum new tokens for the final flush. Default: 512.
     pub max_new_tokens_final: usize,
-    /// Optional context text from a previous session (e.g. last ~200 chars of prior
-    /// transcript). Used as the prefix during cold-start chunks to guide vocabulary
-    /// and style consistency across session resets. After cold start, the normal
-    /// rollback mechanism takes over with real transcription tokens.
     pub initial_text: Option<String>,
 }
 
@@ -43,48 +32,36 @@ impl Default for StreamingOptions {
 }
 
 impl StreamingOptions {
-    /// Set the audio chunk size in seconds.
     pub fn with_chunk_size_sec(mut self, sec: f32) -> Self {
         self.chunk_size_sec = sec;
         self
     }
 
-    /// Set the number of initial cold-start chunks.
     pub fn with_unfixed_chunk_num(mut self, n: usize) -> Self {
         self.unfixed_chunk_num = n;
         self
     }
 
-    /// Set the number of tokens to roll back from the end.
     pub fn with_unfixed_token_num(mut self, n: usize) -> Self {
         self.unfixed_token_num = n;
         self
     }
 
-    /// Set the maximum new tokens per streaming step.
     pub fn with_max_new_tokens_streaming(mut self, n: usize) -> Self {
         self.max_new_tokens_streaming = n;
         self
     }
 
-    /// Set the maximum new tokens for the final flush.
     pub fn with_max_new_tokens_final(mut self, n: usize) -> Self {
         self.max_new_tokens_final = n;
         self
     }
 
-    /// Force a specific language.
     pub fn with_language(mut self, language: impl Into<String>) -> Self {
         self.language = Some(language.into());
         self
     }
 
-    /// Provide context text from a previous session for cross-session continuity.
-    ///
-    /// During cold-start chunks (before real rollback tokens are available),
-    /// this text is used as the decoder prefix, guiding the model's vocabulary
-    /// and style to be consistent with the prior transcript. After cold start,
-    /// the normal rollback mechanism takes over automatically.
     pub fn with_initial_text(mut self, text: impl Into<String>) -> Self {
         let t = text.into();
         self.initial_text = if t.is_empty() { None } else { Some(t) };
@@ -92,33 +69,19 @@ impl StreamingOptions {
     }
 }
 
-/// Opaque streaming transcription state.
-///
-/// Created by [`AsrInference::init_streaming`]. Feed audio chunks via
-/// [`AsrInference::feed_audio`] and finalize with [`AsrInference::finish_streaming`].
 pub struct StreamingState {
-    /// Unconsumed audio samples (partial chunk)
     buffer: Vec<f32>,
-    /// All audio samples accumulated from the start
     audio_accum: Vec<f32>,
-    /// Number of samples per chunk
     chunk_size_samples: usize,
-    /// Number of chunks processed so far
     chunk_id: usize,
-    /// Raw generated token IDs from the last generation (full sequence including prefix)
     raw_token_ids: Vec<u32>,
-    /// Streaming options
     options: StreamingOptions,
-    /// Detected or forced language
     language: String,
-    /// Current best transcription text
     text: String,
-    /// Encoder cache for incremental encoding (avoids re-encoding completed windows)
     encoder_cache: EncoderCache,
 }
 
 impl AsrInference {
-    /// Initialize a new streaming transcription session.
     pub fn init_streaming(&self, options: StreamingOptions) -> StreamingState {
         let chunk_size_samples = (options.chunk_size_sec * 16000.0) as usize;
         StreamingState {
@@ -134,11 +97,6 @@ impl AsrInference {
         }
     }
 
-    /// Feed audio samples (16 kHz f32) into the streaming state.
-    ///
-    /// When enough samples accumulate to form a chunk, runs inference on all
-    /// accumulated audio and returns the latest transcription. Returns `None`
-    /// if the buffer hasn't accumulated a full chunk yet.
     pub fn feed_audio(
         &self,
         state: &mut StreamingState,
@@ -150,7 +108,6 @@ impl AsrInference {
             return Ok(None);
         }
 
-        // Acquire lock once for the entire step
         let inner = self.inner.lock()
             .map_err(|_| AsrError::Inference(anyhow::anyhow!("mutex poisoned")))?;
 
@@ -160,10 +117,6 @@ impl AsrInference {
         Ok(Some(result))
     }
 
-    /// Finish the streaming session: flush any remaining buffered audio and run
-    /// a final inference pass with higher token budget.
-    ///
-    /// Returns the final transcription result.
     pub fn finish_streaming(
         &self,
         state: &mut StreamingState,
@@ -176,11 +129,9 @@ impl AsrInference {
             });
         }
 
-        // Acquire lock once for the entire final step
         let inner = self.inner.lock()
             .map_err(|_| AsrError::Inference(anyhow::anyhow!("mutex poisoned")))?;
 
-        // Use incremental encoder for efficiency
         let audio_embeds = encode_audio_incremental(&inner, state)
             .map_err(AsrError::Inference)?;
 
@@ -206,7 +157,6 @@ impl AsrInference {
     }
 }
 
-/// Encode audio using incremental encoder (leverages window cache).
 fn encode_audio_incremental(
     inner: &AsrInferenceInner,
     state: &mut StreamingState,
@@ -220,12 +170,10 @@ fn encode_audio_incremental(
     Ok(audio_embeds)
 }
 
-/// Run one streaming inference step (called with lock already held).
 fn run_streaming_step(
     inner: &AsrInferenceInner,
     state: &mut StreamingState,
 ) -> Result<TranscribeResult> {
-    // Use incremental encoder to avoid re-encoding completed windows
     let audio_embeds = encode_audio_incremental(inner, state)?;
 
     let prefix = build_prefix(inner, state);
@@ -248,7 +196,6 @@ fn run_streaming_step(
 
     let result = inner.decode_result(&full_ids, state.options.language.as_deref())?;
 
-    // Update state
     state.raw_token_ids = full_ids;
     state.text = result.text.clone();
     state.language = result.language.clone();
@@ -256,10 +203,6 @@ fn run_streaming_step(
     Ok(result)
 }
 
-/// Compute the prefix token IDs for rollback conditioning (pure logic, no tokenizer).
-///
-/// Returns `None` during cold start, when no tokens exist, or when all tokens
-/// would be rolled back. Otherwise returns the slice of tokens to keep.
 pub(crate) fn compute_prefix_ids(state: &StreamingState) -> Option<&[u32]> {
     if state.chunk_id <= state.options.unfixed_chunk_num {
         return None;
@@ -274,14 +217,7 @@ pub(crate) fn compute_prefix_ids(state: &StreamingState) -> Option<&[u32]> {
     Some(&state.raw_token_ids[..keep])
 }
 
-/// Build the prefix text for the current streaming step using the rollback strategy.
-///
-/// For the first `unfixed_chunk_num` chunks (cold start), uses `initial_text`
-/// from options (if set) to provide cross-session context. After cold start,
-/// we take the previous raw token output and drop the last `unfixed_token_num`
-/// tokens, then decode the remaining to text.
 pub(crate) fn build_prefix(inner: &AsrInferenceInner, state: &StreamingState) -> Option<String> {
-    // During cold start, use initial_text for cross-session context if available.
     if state.chunk_id <= state.options.unfixed_chunk_num {
         return state.options.initial_text.clone();
     }
@@ -296,9 +232,6 @@ pub(crate) fn build_prefix(inner: &AsrInferenceInner, state: &StreamingState) ->
     }
 }
 
-/// Try to drain one full chunk from the buffer into the audio accumulator.
-///
-/// Returns `true` if a chunk was drained (and `chunk_id` incremented).
 fn try_drain_chunk(state: &mut StreamingState) -> bool {
     if state.buffer.len() < state.chunk_size_samples {
         return false;
@@ -309,9 +242,6 @@ fn try_drain_chunk(state: &mut StreamingState) -> bool {
     true
 }
 
-/// Flush any remaining buffered audio into the accumulator.
-///
-/// Returns `true` if the accumulator is non-empty (i.e. there is audio to process).
 fn flush_remaining_buffer(state: &mut StreamingState) -> bool {
     if !state.buffer.is_empty() {
         let remaining: Vec<f32> = state.buffer.drain(..).collect();
@@ -321,7 +251,6 @@ fn flush_remaining_buffer(state: &mut StreamingState) -> bool {
     !state.audio_accum.is_empty()
 }
 
-/// Combine prefix token IDs (from rollback) with newly generated token IDs.
 pub(crate) fn combine_prefix_and_generated(
     state: &StreamingState,
     prefix: &Option<String>,
@@ -346,7 +275,6 @@ pub(crate) fn combine_prefix_and_generated(
 mod tests {
     use super::*;
 
-    /// Helper to create a StreamingState with controllable internals for testing.
     fn make_state(
         chunk_size_sec: f32,
         unfixed_chunk_num: usize,
@@ -375,7 +303,6 @@ mod tests {
         }
     }
 
-    // ── StreamingOptions defaults ────────────────────────────────────────
 
     #[test]
     fn test_streaming_options_default() {
@@ -389,7 +316,6 @@ mod tests {
         assert!(opts.initial_text.is_none());
     }
 
-    // ── chunk_size_samples calculation ───────────────────────────────────
 
     #[test]
     fn test_chunk_size_samples_2sec() {
@@ -409,22 +335,21 @@ mod tests {
         assert_eq!(state.chunk_size_samples, 8000);
     }
 
-    // ── try_drain_chunk ─────────────────────────────────────────────────
 
     #[test]
     fn test_drain_not_enough_for_chunk() {
         let mut state = make_state(2.0, 2, 5);
-        state.buffer = vec![0.0; 16000]; // 1 second < 2 second chunk
+        state.buffer = vec![0.0; 16000];
         assert!(!try_drain_chunk(&mut state));
         assert_eq!(state.chunk_id, 0);
         assert!(state.audio_accum.is_empty());
-        assert_eq!(state.buffer.len(), 16000); // buffer unchanged
+        assert_eq!(state.buffer.len(), 16000);
     }
 
     #[test]
     fn test_drain_exactly_one_chunk() {
         let mut state = make_state(2.0, 2, 5);
-        state.buffer = vec![0.1; 32000]; // exactly one chunk
+        state.buffer = vec![0.1; 32000];
         assert!(try_drain_chunk(&mut state));
         assert_eq!(state.chunk_id, 1);
         assert_eq!(state.audio_accum.len(), 32000);
@@ -434,14 +359,13 @@ mod tests {
     #[test]
     fn test_drain_partial_remainder() {
         let mut state = make_state(2.0, 2, 5);
-        state.buffer = vec![0.1; 40000]; // 1.25 chunks worth
+        state.buffer = vec![0.1; 40000];
         assert!(try_drain_chunk(&mut state));
         assert_eq!(state.chunk_id, 1);
         assert_eq!(state.audio_accum.len(), 32000);
-        assert_eq!(state.buffer.len(), 8000); // leftover
+        assert_eq!(state.buffer.len(), 8000);
     }
 
-    // ── combine_prefix_and_generated ────────────────────────────────────
 
     #[test]
     fn test_combine_no_prefix() {
@@ -500,7 +424,6 @@ mod tests {
         assert_eq!(result, vec![10, 100, 200]);
     }
 
-    // ── compute_prefix_ids ──────────────────────────────────────────────
 
     #[test]
     fn test_prefix_cold_start_chunk1() {
@@ -549,7 +472,6 @@ mod tests {
         assert_eq!(compute_prefix_ids(&state), None);
     }
 
-    // ── flush_remaining_buffer ──────────────────────────────────────────
 
     #[test]
     fn test_flush_empty_state_returns_false() {
@@ -573,14 +495,13 @@ mod tests {
     #[test]
     fn test_flush_empty_buffer_with_existing_accum() {
         let mut state = make_state(2.0, 2, 5);
-        state.audio_accum = vec![0.1; 32000]; // already has audio
+        state.audio_accum = vec![0.1; 32000];
         state.chunk_id = 1;
         assert!(flush_remaining_buffer(&mut state));
-        assert_eq!(state.chunk_id, 1); // unchanged, buffer was empty
+        assert_eq!(state.chunk_id, 1);
         assert_eq!(state.audio_accum.len(), 32000);
     }
 
-    // ── EncoderCache ────────────────────────────────────────────────────
 
     #[test]
     fn test_encoder_cache_new_empty() {
@@ -594,11 +515,10 @@ mod tests {
         assert_eq!(cache.cached_tokens(), 0);
     }
 
-    // ── Multiple chunks via try_drain_chunk ──────────────────────────────
 
     #[test]
     fn test_multi_chunk_accumulation() {
-        let mut state = make_state(1.0, 2, 5); // 1 second chunks = 16000 samples
+        let mut state = make_state(1.0, 2, 5);
 
         for i in 0..3 {
             let samples = vec![0.01 * (i as f32 + 1.0); 16000];
@@ -611,40 +531,33 @@ mod tests {
         assert!(state.buffer.is_empty());
     }
 
-    // ── Rollback prefix evolution over chunks ───────────────────────────
 
     #[test]
     fn test_prefix_evolution_across_chunks() {
         let mut state = make_state(2.0, 2, 5);
 
-        // Chunk 1: cold start → no prefix
         state.chunk_id = 1;
         assert_eq!(compute_prefix_ids(&state), None);
 
-        // Chunk 2: still cold start
         state.chunk_id = 2;
         state.raw_token_ids = vec![10, 20, 30, 40, 50, 60, 70, 80];
         assert_eq!(compute_prefix_ids(&state), None);
 
-        // Chunk 3: prefix kicks in, rollback 5 → keep first 3
         state.chunk_id = 3;
         let prefix_ids = compute_prefix_ids(&state).unwrap();
         assert_eq!(prefix_ids, &[10, 20, 30]);
 
-        // Simulate generation: combine prefix + new tokens
         let new_generated = vec![100, 200, 300, 400];
-        let prefix = Some("dummy".to_string()); // just needs to be Some
+        let prefix = Some("dummy".to_string());
         let full = combine_prefix_and_generated(&state, &prefix, &new_generated);
         assert_eq!(full, vec![10, 20, 30, 100, 200, 300, 400]);
         state.raw_token_ids = full;
 
-        // Chunk 4: rollback 5 from 7 → keep first 2
         state.chunk_id = 4;
         let prefix_ids = compute_prefix_ids(&state).unwrap();
         assert_eq!(prefix_ids, &[10, 20]);
     }
 
-    // ── Language option forwarding ──────────────────────────────────────
 
     #[test]
     fn test_streaming_options_with_language() {
@@ -661,7 +574,6 @@ mod tests {
         assert!(opts.language.is_none());
     }
 
-    // ── initial_text ──────────────────────────────────────────────────────
 
     #[test]
     fn test_streaming_options_default_initial_text_is_none() {
@@ -696,8 +608,6 @@ mod tests {
 
     #[test]
     fn test_compute_prefix_ids_cold_start_returns_none_regardless_of_initial_text() {
-        // compute_prefix_ids is pure token logic — it always returns None during cold start.
-        // The build_prefix function is responsible for returning initial_text instead.
         let mut state = make_state(2.0, 2, 5);
         state.options.initial_text = Some("context".to_string());
         state.chunk_id = 1;
@@ -707,7 +617,6 @@ mod tests {
 
     #[test]
     fn test_compute_prefix_ids_after_cold_start_ignores_initial_text() {
-        // After cold start, normal rollback is used regardless of initial_text.
         let mut state = make_state(2.0, 2, 5);
         state.options.initial_text = Some("context".to_string());
         state.chunk_id = 3;

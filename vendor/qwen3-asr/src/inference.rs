@@ -11,44 +11,26 @@ use crate::encoder::AudioEncoder;
 use crate::error::AsrError;
 use crate::mel::{load_audio_wav, MelExtractor};
 
-// Special token IDs
 pub(crate) const IM_END_TOKEN_ID: i64 = 151645;
 pub(crate) const ENDOFTEXT_TOKEN_ID: i64 = 151643;
-// ASR-specific separator token (not in base Qwen3 tokenizer vocab, hence decodes to "")
 pub(crate) const ASR_TEXT_SEP_TOKEN_ID: u32 = 151704;
 
 pub(crate) const MEL_SAMPLE_RATE: u32 = 16000;
-const N_FFT:           usize = 400; // Whisper-compatible FFT window (25ms @ 16kHz)
-const HOP_LENGTH:      usize = 160; // Whisper-compatible hop size  (10ms @ 16kHz)
+const N_FFT:           usize = 400;
+const HOP_LENGTH:      usize = 160;
 
-// Prompt structure token IDs (Qwen3 chat template)
-pub(crate) const TOK_IM_START:  i64 = 151644; // <|im_start|>
-pub(crate) const TOK_SYSTEM:    i64 = 8948;   // "system"
-pub(crate) const TOK_NEWLINE:   i64 = 198;    // "\n"
-pub(crate) const TOK_IM_END:    i64 = IM_END_TOKEN_ID; // 151645
-pub(crate) const TOK_USER:      i64 = 872;    // "user"
-pub(crate) const TOK_ASSISTANT: i64 = 77091;  // "assistant"
+pub(crate) const TOK_IM_START:  i64 = 151644;
+pub(crate) const TOK_SYSTEM:    i64 = 8948;
+pub(crate) const TOK_NEWLINE:   i64 = 198;
+pub(crate) const TOK_IM_END:    i64 = IM_END_TOKEN_ID;
+pub(crate) const TOK_USER:      i64 = 872;
+pub(crate) const TOK_ASSISTANT: i64 = 77091;
 
-/// Options controlling the transcription behaviour.
-///
-/// Construct via [`TranscribeOptions::default()`] and then mutate the fields
-/// you need to override:
-///
-/// ```
-/// # use qwen3_asr::TranscribeOptions;
-/// let mut opts = TranscribeOptions::default();
-/// opts.language = Some("english".into());
-/// ```
 #[non_exhaustive]
 pub struct TranscribeOptions {
-    /// Force a specific language (e.g. `"english"`). `None` enables auto-detection.
     pub language: Option<String>,
-    /// Optional vocabulary supplied in the system turn.
     pub context: String,
-    /// Maximum number of new tokens to generate. Default: 512.
     pub max_new_tokens: usize,
-    /// fi-whisper: checked between encoder operations and encoder/decoder layers; `true` aborts with
-    /// [`Cancelled`].
     pub abort: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
@@ -58,7 +40,6 @@ impl Default for TranscribeOptions {
     }
 }
 
-/// fi-whisper: error returned (wrapped in [`AsrError::Inference`]) when `abort` fired.
 #[derive(Debug, thiserror::Error)]
 #[error("transcription cancelled")]
 pub struct Cancelled;
@@ -71,19 +52,16 @@ pub(crate) fn check_abort(aborted: &dyn Fn() -> bool) -> anyhow::Result<()> {
 }
 
 impl TranscribeOptions {
-    /// Set the maximum number of new tokens to generate.
     pub fn with_max_new_tokens(mut self, max_new_tokens: usize) -> Self {
         self.max_new_tokens = max_new_tokens;
         self
     }
 
-    /// Force a specific language (e.g. `"english"`).
     pub fn with_language(mut self, language: impl Into<String>) -> Self {
         self.language = Some(language.into());
         self
     }
 
-    /// fi-whisper: abort the transcription when `abort` returns `true`.
     pub fn with_abort(mut self, abort: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         self.abort = Some(std::sync::Arc::new(abort));
         self
@@ -106,16 +84,11 @@ pub(crate) struct AsrInferenceInner {
     pub(crate) device: Device,
 }
 
-// SAFETY: The raw pointers inside candle Metal tensors point to heap-allocated
-// buffers managed via Arc, not thread-local storage. Transferring ownership to
-// another thread is therefore safe. Concurrent access is prevented by the
-// enclosing Mutex<AsrInferenceInner>.
 unsafe impl Send for AsrInferenceInner {}
 
 pub struct AsrInference {
     pub(crate) inner: Mutex<AsrInferenceInner>,
 }
-// AsrInference: Send + Sync automatically — Mutex<T>: Send+Sync when T: Send.
 
 impl AsrInference {
     pub fn load(model_dir: &Path, device: Device) -> crate::Result<Self> {
@@ -150,26 +123,6 @@ impl AsrInference {
         Self::build_engine(config, weights, tokenizer, device).map_err(AsrError::ModelLoad)
     }
 
-    /// Download a model from HuggingFace Hub (if not already cached) and load it.
-    ///
-    /// `cache_dir` specifies where model files are stored persistently.
-    /// A `.complete` marker file inside the model subdirectory indicates that
-    /// all files have been downloaded successfully; subsequent calls skip the
-    /// download entirely.
-    ///
-    /// Requires the `hub` feature flag.
-    ///
-    /// # Example
-    /// ```no_run
-    /// # use candle_core::Device;
-    /// # use std::path::Path;
-    /// let engine = qwen3_asr::AsrInference::from_pretrained(
-    ///     "Qwen/Qwen3-ASR-0.6B",
-    ///     Path::new("models/"),
-    ///     Device::Cpu,
-    /// )?;
-    /// # Ok::<(), qwen3_asr::AsrError>(())
-    /// ```
     #[cfg(feature = "hub")]
     pub fn from_pretrained(model_id: &str, cache_dir: &Path, device: Device) -> crate::Result<Self> {
         let model_dir = crate::hub::ensure_model_cached(model_id, cache_dir).map_err(AsrError::ModelLoad)?;
@@ -210,7 +163,6 @@ impl AsrInference {
         Ok(AsrInference { inner: Mutex::new(inner) })
     }
 
-    /// Transcribe from a WAV file path.
     pub fn transcribe(
         &self,
         audio_path: &str,
@@ -224,7 +176,6 @@ impl AsrInference {
         inner.run_inference(&samples, &options).map_err(AsrError::Inference)
     }
 
-    /// Transcribe directly from pre-loaded 16 kHz f32 samples.
     pub fn transcribe_samples(
         &self,
         samples: &[f32],
@@ -251,15 +202,13 @@ impl AsrInferenceInner {
             &audio_embeds,
             options.language.as_deref(),
             &options.context,
-            None, // no prefix
+            None,
             options.max_new_tokens,
             &aborted,
         )?;
         self.decode_result(&generated_ids, options.language.as_deref())
     }
 
-    /// Extract mel spectrogram and run the audio encoder.
-    /// Returns audio embeddings [num_audio_tokens, output_dim].
     fn encode_audio_with_abort(&self, samples: &[f32], aborted: &dyn Fn() -> bool) -> anyhow::Result<Tensor> {
         check_abort(aborted)?;
         let (mel_data, n_mels, n_frames) = self.mel_extractor.extract(samples)?;
@@ -272,13 +221,6 @@ impl AsrInferenceInner {
         Ok(audio_embeds)
     }
 
-    /// Run the full decoder pipeline: build prompt, prefill, generate tokens.
-    ///
-    /// `prefix_text`: optional text to prepend to the assistant turn (for streaming
-    /// rollback). The prefix tokens are included in the prompt and the model
-    /// generates continuation tokens after them.
-    ///
-    /// Returns the raw generated token IDs (not including prompt/prefix tokens).
     pub(crate) fn generate(
         &self,
         audio_embeds: &Tensor,
@@ -301,12 +243,10 @@ impl AsrInferenceInner {
         check_abort(aborted)?;
         let num_audio_tokens = audio_embeds.dims()[0];
 
-        // Build prompt token IDs (with optional prefix)
         let (input_ids, audio_start_pos) =
             self.build_prompt(num_audio_tokens, language, context, prefix_text)?;
         let seq_len = input_ids.len();
 
-        // Build embeddings, inject audio at the audio pad positions
         let before_ids: Vec<i64> = input_ids[..audio_start_pos].to_vec();
         let after_ids: Vec<i64> = input_ids[audio_start_pos + num_audio_tokens..].to_vec();
 
@@ -326,7 +266,6 @@ impl AsrInferenceInner {
         let hidden_states =
             Tensor::cat(&[&before_emb, &audio_emb, &after_emb], 0)?.unsqueeze(0)?;
 
-        // Precompute MRoPE cos/sin table
         let text_cfg = &self.config.thinker_config.text_config;
         let total_positions = seq_len + max_new_tokens;
         let all_pos: Vec<i64> = (0..total_positions as i64).collect();
@@ -343,7 +282,6 @@ impl AsrInferenceInner {
         let cos = cos_table.narrow(0, 0, seq_len)?;
         let sin = sin_table.narrow(0, 0, seq_len)?;
 
-        // Prefill
         check_abort(aborted)?;
         let mask = create_causal_mask(seq_len, 0, &self.device)?;
         let mut kv_cache = KvCache::new(text_cfg.num_hidden_layers);
@@ -357,7 +295,6 @@ impl AsrInferenceInner {
             aborted,
         )?;
 
-        // Autoregressive generation
         let mut generated_ids: Vec<u32> = Vec::new();
         let eos_ids: &[i64] = &[ENDOFTEXT_TOKEN_ID, IM_END_TOKEN_ID];
 
@@ -425,7 +362,6 @@ impl AsrInferenceInner {
         Ok(generated_ids)
     }
 
-    /// Decode generated token IDs into a TranscribeResult.
     pub(crate) fn decode_result(
         &self,
         generated_ids: &[u32],
@@ -460,7 +396,6 @@ impl AsrInferenceInner {
         Ok(TranscribeResult { text, language: lang, raw_output: raw_text })
     }
 
-    /// Encode text into token IDs using the tokenizer.
     #[allow(dead_code)]
     pub(crate) fn tokenizer_encode(&self, text: &str) -> anyhow::Result<Vec<u32>> {
         let enc = self
@@ -470,14 +405,12 @@ impl AsrInferenceInner {
         Ok(enc.get_ids().to_vec())
     }
 
-    /// Decode token IDs into text using the tokenizer.
     pub(crate) fn tokenizer_decode(&self, ids: &[u32]) -> anyhow::Result<String> {
         self.tokenizer
             .decode(ids, true)
             .map_err(|e| anyhow::anyhow!("decode: {}", e))
     }
 
-    /// Build prompt token IDs with optional prefix text in the assistant turn.
     pub(crate) fn build_prompt(
         &self,
         num_audio_tokens: usize,
@@ -524,7 +457,6 @@ impl AsrInferenceInner {
             tokens.push(TOK_NEWLINE);
         }
 
-        // Append prefix text tokens (for streaming rollback)
         if let Some(prefix) = prefix_text {
             if !prefix.is_empty() {
                 let enc = self
@@ -550,7 +482,6 @@ fn parse_asr_output(raw: &str, language_forced: bool) -> (String, String) {
             let text = rest[pos + "<asr_text>".len()..].trim().to_string();
             return (lang, text);
         }
-        // Find first non-alphabetic char to split lang from text
         let mut lang_end = rest.len();
         for (i, c) in rest.char_indices() {
             if c.is_whitespace() || !c.is_alphabetic() {
@@ -575,10 +506,6 @@ fn capitalize_first(s: &str) -> String {
     }
 }
 
-/// Convert BF16/F16 weight tensors to F32 when running on CPU.
-///
-/// candle's CPU backend does not support BF16/F16 matmul. Metal and CUDA
-/// handle these natively, so this conversion only triggers on CPU.
 fn maybe_convert_weights_for_cpu(weights: &mut HashMap<String, Tensor>, device: &Device) {
     if !device.is_cpu() {
         return;
@@ -605,8 +532,6 @@ fn maybe_convert_weights_for_cpu(weights: &mut HashMap<String, Tensor>, device: 
     }
 }
 
-/// fi-whisper: map tensor names of the Transformers-native checkpoint (`Qwen/Qwen3-ASR-*-hf`)
-/// to the original `thinker.*` layout. The tensors themselves are identical.
 fn remap_hf_weights(weights: HashMap<String, Tensor>) -> HashMap<String, Tensor> {
     weights
         .into_iter()
@@ -629,9 +554,7 @@ pub(crate) fn remap_hf_name(name: &str) -> String {
     name.to_string()
 }
 
-/// Load safetensors weights from a directory (single file or sharded).
 fn load_weights(model_dir: &Path, device: &Device) -> anyhow::Result<HashMap<String, Tensor>> {
-    // Check for sharded model
     let index_path = model_dir.join("model.safetensors.index.json");
     if index_path.exists() {
         let index_content = std::fs::read_to_string(&index_path)?;
@@ -657,7 +580,6 @@ fn load_weights(model_dir: &Path, device: &Device) -> anyhow::Result<HashMap<Str
         return Ok(all_weights);
     }
 
-    // Single file
     let model_path = model_dir.join("model.safetensors");
     load_checkpoint(&model_path, device)
 }
@@ -667,11 +589,8 @@ fn load_checkpoint(path: &Path, device: &Device) -> anyhow::Result<HashMap<Strin
     {
         use std::os::windows::fs::OpenOptionsExt;
         let file = std::fs::OpenOptions::new().read(true).share_mode(1).open(path)?;
-        // SAFETY: FILE_SHARE_READ excludes writers, writable mappings and deletion until file drops.
-        // Map this handle, not a reopened path; mapping drops before the file guard.
         let mapping = unsafe { memmap2::Mmap::map(&file)? };
         let weights = candle_core::safetensors::load_buffer(&mapping, device);
-        // Finish uploads before unmapping, including when a later tensor failed to load.
         device.synchronize()?;
         Ok(weights?)
     }
@@ -698,7 +617,6 @@ mod tests {
         let inner = model.inner.lock().unwrap();
         let mel = Tensor::zeros((128, 100), DType::F32, &inner.device).unwrap();
         let checks = Cell::new(0);
-        // Entry, chunk, three convolutions, then two layer boundaries.
         let error = inner.audio_encoder.forward_with_abort(&mel, &|| {
             checks.set(checks.get() + 1);
             checks.get() == 7
@@ -708,14 +626,12 @@ mod tests {
 
         let embeds = inner.audio_encoder.forward_with_abort(&mel, &|| false).unwrap();
         checks.set(0);
-        // Generation entry, prefill, decoder entry, then two layer boundaries.
         let error = inner.generate_with_abort(&embeds, Some("Indonesian"), "", None, 1, &|| {
             checks.set(checks.get() + 1);
             checks.get() == 5
         }).unwrap_err();
         assert!(error.downcast_ref::<Cancelled>().is_some(), "{error:#}");
         assert_eq!(checks.get(), 5);
-        // Partial prefill cache must not contaminate the next inference.
         inner.generate_with_abort(&embeds, Some("Indonesian"), "", None, 1, &|| false).unwrap();
     }
 

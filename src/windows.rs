@@ -1,5 +1,3 @@
-//! Integrasi Win32: single instance, foreground target, Unicode SendInput, clipboard, tray, hotkey.
-
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,8 +33,6 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-// --- Single instance ---
-
 const ACTIVATE_EVENT: &str = "Local\\fi-whisper.activate";
 
 pub struct InstanceGuard(HANDLE, HANDLE);
@@ -48,14 +44,12 @@ impl Drop for InstanceGuard {
     }
 }
 
-/// Mutex bernama di namespace sesi pengguna. `None` jika instance lain sudah berjalan.
 pub fn single_instance() -> Option<InstanceGuard> {
     let event_name = wide(ACTIVATE_EVENT);
     let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, event_name.as_ptr()) };
     let name = wide("Local\\fi-whisper.single-instance");
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     if handle.is_null() {
-        // Gagal membuat mutex bukan bukti ada instance lain; jalankan tanpa guard.
         return Some(InstanceGuard(handle, event));
     }
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
@@ -116,7 +110,6 @@ impl Drop for Activation {
     }
 }
 
-/// Area kerja monitor jendela utama dalam piksel desktop, termasuk offset monitor sekunder.
 pub fn monitor_work_area(hwnd: isize) -> Option<windows_sys::Win32::Foundation::RECT> {
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -128,8 +121,6 @@ pub fn monitor_work_area(hwnd: isize) -> Option<windows_sys::Win32::Foundation::
     };
     (unsafe { GetMonitorInfoW(monitor, &mut info) } != 0).then_some(info.rcWork)
 }
-
-// --- Target foreground ---
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Target {
@@ -159,7 +150,6 @@ fn is_shell(hwnd: HWND) -> bool {
     )
 }
 
-/// Jendela aplikasi lain yang sedang fokus. Desktop, taskbar, dan fi-whisper sendiri ditolak.
 pub fn foreground_target() -> Option<Target> {
     let hwnd = unsafe { GetForegroundWindow() };
     let target = window_target(hwnd)?;
@@ -172,7 +162,6 @@ pub enum Blocked {
     TargetChanged,
 }
 
-/// Keputusan murni: boleh mengetik hanya ke target awal yang masih fokus.
 pub fn may_insert(start: Option<Target>, now: Option<Target>) -> Result<Target, Blocked> {
     let start = start.ok_or(Blocked::NoTarget)?;
     if now == Some(start) {
@@ -199,16 +188,10 @@ fn modifiers_down() -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Inserted {
     Done,
-    /// Tidak ada karakter yang dikirim.
     Blocked(String),
-    /// Sebagian karakter terkirim lalu dihentikan; jangan diulang.
-    Partial {
-        sent: usize,
-        total: usize,
-    },
+    Partial { sent: usize, total: usize },
 }
 
-/// Ketik `text` ke target dengan KEYEVENTF_UNICODE. Foreground diperiksa sebelum setiap batch.
 pub fn insert_text(target: Target, text: &str, cancelled: &AtomicBool) -> Inserted {
     let deadline = Instant::now() + Duration::from_millis(1500);
     while modifiers_down() {
@@ -242,7 +225,6 @@ fn insert_batches(
     mut foreground: impl FnMut(Target) -> Option<Target>,
     mut send: impl FnMut(&[INPUT]) -> usize,
 ) -> Inserted {
-    // Teks satu paragraf; baris baru tidak dikirim sebagai Enter.
     let chars: Vec<char> = text
         .chars()
         .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
@@ -270,7 +252,6 @@ fn insert_batches(
         let inputs = unicode_inputs(batch);
         let accepted = send(&inputs);
         if accepted != inputs.len() {
-            // Event yang sudah diterima tidak bisa ditarik kembali.
             return if sent == 0 && accepted == 0 {
                 Inserted::Blocked(
                     "Windows menolak input (mungkin aplikasi tujuan berjalan sebagai administrator)."
@@ -288,7 +269,6 @@ fn insert_batches(
     Inserted::Done
 }
 
-/// Keydown/keyup per unit UTF-16; surrogate pair tetap berurutan dalam satu batch.
 pub fn unicode_inputs(chars: &[char]) -> Vec<INPUT> {
     let mut buf = [0u16; 2];
     let mut inputs = Vec::with_capacity(chars.len() * 4);
@@ -312,8 +292,6 @@ pub fn unicode_inputs(chars: &[char]) -> Vec<INPUT> {
     }
     inputs
 }
-
-// --- Jendela utama ---
 
 pub struct StartupWindow {
     hwnd: isize,
@@ -353,9 +331,7 @@ fn set_cloaked(hwnd: isize, cloaked: bool) -> bool {
     }
 }
 
-/// Bangunkan event loop tersembunyi tanpa memblokir thread pemantau aktivasi.
 pub fn request_show_window(hwnd: isize) {
-    // Harus sebelum ShowWindowAsync: event loop bisa bangun setelah jendela ditampilkan.
     set_cloaked(hwnd, true);
     let hwnd = hwnd as HWND;
     unsafe {
@@ -391,16 +367,12 @@ pub fn show_window(hwnd: isize) {
     }
 }
 
-/// Sembunyikan langsung lewat Win32. `ViewportCommand::Visible(false)` tidak dipakai karena winit
-/// menyimpan status visible sendiri: setelah jendela ditampilkan lagi oleh `show_window`, perintah
-/// hide berikutnya dianggap no-op dan tombol close tampak tidak bekerja.
 pub fn hide_window(hwnd: isize) {
     unsafe {
         ShowWindow(hwnd as HWND, SW_HIDE);
     }
 }
 
-/// Pelepasan satu kali saat masuk tray dalam keadaan idle.
 pub fn trim_idle_memory() {
     unsafe {
         windows_sys::Win32::System::ProcessStatus::EmptyWorkingSet(
@@ -409,10 +381,6 @@ pub fn trim_idle_memory() {
     }
 }
 
-// --- Clipboard eksplisit ---
-
-/// Salin teks dan tandai agar tidak masuk Clipboard History/cloud sync serta diabaikan
-/// pemantau clipboard yang menghormati format pengecualian.
 pub fn copy_text(owner: isize, text: &str) -> Result<(), String> {
     unsafe {
         if OpenClipboard(owner as HWND) == 0 {
@@ -425,7 +393,7 @@ pub fn copy_text(owner: isize, text: &str) -> Result<(), String> {
             set_data(CF_UNICODETEXT, &wide(text))?;
             for name in ["CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"] {
                 let format = RegisterClipboardFormatW(wide(name).as_ptr());
-                set_data(format, &[0u16, 0u16])?; // DWORD 0
+                set_data(format, &[0u16, 0u16])?;
             }
             let format = RegisterClipboardFormatW(
                 wide("ExcludeClipboardContentFromMonitorProcessing").as_ptr(),
@@ -459,10 +427,7 @@ unsafe fn set_data(format: u32, data: &[u16]) -> Result<(), String> {
     Ok(())
 }
 
-// --- Hotkey global ---
-
 type HotkeyCallback = dyn Fn(bool) + Send + Sync;
-// Setter dependency memakai OnceCell; handler tetap hanya meneruskan ke pemilik yang masih hidup.
 struct HotkeyBinding {
     id: u32,
     pressed: bool,
@@ -482,7 +447,6 @@ fn hotkey_event(e: GlobalHotKeyEvent) {
     }
 }
 
-/// Harus dibuat di thread utama (message loop winit).
 pub struct Hotkeys {
     manager: GlobalHotKeyManager,
     pub active: Option<(HotKey, String)>,
@@ -502,7 +466,6 @@ impl Hotkeys {
         })
     }
 
-    /// Daftarkan shortcut baru; shortcut lama dilepas hanya jika yang baru berhasil.
     pub fn set(&mut self, text: &str) -> Result<(), String> {
         let hotkey: HotKey = text
             .trim()
@@ -541,8 +504,6 @@ impl Drop for Hotkeys {
         }
     }
 }
-
-// --- Tray ---
 
 pub enum TrayAction {
     Open,
@@ -597,7 +558,6 @@ fn tray_event(e: TrayIconEvent) {
     }
 }
 
-/// Buat ikon tray. Handler dipanggil dari message loop thread utama.
 pub fn create_tray(on_action: impl Fn(TrayAction) + Send + Sync + 'static) -> Result<Tray, String> {
     let open = MenuItem::new("Buka fi-whisper", true, None);
     let cancel = MenuItem::new("Batalkan rekaman/proses", true, None);
@@ -626,13 +586,11 @@ pub fn create_tray(on_action: impl Fn(TrayAction) + Send + Sync + 'static) -> Re
     })
 }
 
-/// Ikon tray dari logo aplikasi (Windows menskalakan ke ukuran tray).
 fn tray_icon_image() -> tray_icon::Icon {
     let n = crate::theme::LOGO_SIZE as u32;
     tray_icon::Icon::from_rgba(crate::theme::LOGO_RGBA.to_vec(), n, n).expect("ikon tray valid")
 }
 
-/// HKCU Run tidak membutuhkan hak administrator dan berjalan saat login pengguna.
 pub fn set_auto_startup(enabled: bool) -> Result<(), String> {
     use windows_sys::Win32::System::Registry::*;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -794,7 +752,6 @@ mod tests {
         assert_eq!(may_insert(None, Some(a)), Err(Blocked::NoTarget));
 
         let inputs = unicode_inputs(&['é', '😀']);
-        // é = 1 unit, 😀 = 2 unit; masing-masing keydown + keyup.
         assert_eq!(inputs.len(), 6);
         let units: Vec<u16> = inputs
             .iter()

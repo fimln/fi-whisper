@@ -1,5 +1,3 @@
-//! Konfigurasi lokal `%LOCALAPPDATA%\fi-whisper\config.json`.
-
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
@@ -7,21 +5,16 @@ use std::path::{Path, PathBuf};
 
 pub const ASR_FILE: &str = "ggml-large-v3-turbo.bin";
 pub const VAD_FILE: &str = "ggml-silero-v6.2.0.bin";
-/// Subfolder `models\` untuk file GGML di atas (sejajar dengan folder Qwen).
 pub const ASR_DIR: &str = "whisper-large-v3-turbo";
 pub const VAD_DIR: &str = "silero-vad-v6.2.0";
-/// Folder checkpoint Transformers `Qwen/Qwen3-ASR-0.6B-hf` (config.json, model.safetensors, tokenizer.json).
 pub const QWEN_DIR: &str = "Qwen3-ASR-0.6B-hf";
-/// Folder checkpoint `Qwen/Qwen3-ASR-1.7B-hf` (layout sama dengan 0.6B-hf).
 pub const QWEN17_DIR: &str = "Qwen3-ASR-1.7B-hf";
 
-/// Mesin ASR. Silero hanya dipakai mesin lokal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Engine {
     #[default]
     #[serde(rename = "whisper")]
     Whisper,
-    /// Nama serde lama dipertahankan agar config versi sebelumnya tetap terbaca sebagai 0.6B.
     #[serde(rename = "qwen3-asr")]
     Qwen3Asr,
     #[serde(rename = "qwen3-asr-1.7b")]
@@ -69,7 +62,6 @@ impl Engine {
         matches!(self, Self::GoogleChirp3 | Self::DeepSeekAsr)
     }
 
-    /// Lokasi model bawaan relatif ke `models\` (file untuk Whisper, folder untuk Qwen).
     pub fn default_name(self) -> &'static str {
         match self {
             Self::Whisper => r"whisper-large-v3-turbo\ggml-large-v3-turbo.bin",
@@ -101,7 +93,6 @@ impl Language {
 
     pub const ALL: [Self; 3] = [Self::Indonesian, Self::Auto, Self::English];
 
-    /// Kode bahasa whisper.cpp; `None` berarti deteksi otomatis (pointer null).
     pub fn code(self) -> Option<&'static str> {
         match self {
             Self::Indonesian => Some("id"),
@@ -118,7 +109,6 @@ impl Language {
         }
     }
 
-    /// Nama bahasa untuk prompt Qwen3-ASR (`language Indonesian<asr_text>`); `None` = deteksi.
     pub fn qwen_name(self) -> Option<&'static str> {
         match self {
             Self::Indonesian => Some("Indonesian"),
@@ -165,18 +155,14 @@ pub struct Config {
     pub deepseek: DeepSeekConfig,
     pub engine: Engine,
     pub asr_model: Option<PathBuf>,
-    /// Folder model Qwen3-ASR 0.6B.
     pub qwen_model: Option<PathBuf>,
-    /// Folder model Qwen3-ASR 1.7B.
     pub qwen17_model: Option<PathBuf>,
     pub vad_model: Option<PathBuf>,
-    /// ID perangkat CPAL; `None` berarti input default sistem.
     pub microphone: Option<String>,
     pub language: Language,
     pub shortcut: String,
     pub hold_to_talk: bool,
     pub vocabulary: Vocabulary,
-    /// `true`: tombol close menyembunyikan jendela ke tray. `false`: keluar dari aplikasi.
     pub close_to_tray: bool,
     pub auto_startup: bool,
     pub focus_enabled: bool,
@@ -212,7 +198,6 @@ pub fn config_path() -> Option<PathBuf> {
     app_dir().map(|d| d.join("config.json"))
 }
 
-/// `Ok(None)` jika file belum ada. File rusak dikembalikan sebagai error dan tidak disentuh.
 pub fn load(path: &Path) -> Result<Option<Config>, String> {
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
@@ -223,7 +208,6 @@ pub fn load(path: &Path) -> Result<Option<Config>, String> {
     }
 }
 
-/// Tulis ke file sementara di direktori yang sama, lalu ganti file lama.
 pub fn save(path: &Path, config: &Config) -> io::Result<()> {
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     fs::create_dir_all(dir)?;
@@ -232,12 +216,9 @@ pub fn save(path: &Path, config: &Config) -> io::Result<()> {
     file.write_all(&serde_json::to_vec_pretty(config).map_err(io::Error::other)?)?;
     file.sync_all()?;
     drop(file);
-    // std::fs::rename memakai MoveFileExW(MOVEFILE_REPLACE_EXISTING) di Windows.
     fs::rename(&tmp, path)
 }
 
-/// Lokasi file model GGML bawaan bila konfigurasi belum memilih file:
-/// `models\<dir>\<file>`, lalu `models\<file>` (layout lama).
 pub fn default_model(dir: &str, file: &str) -> Option<PathBuf> {
     model_candidates(dir)
         .map(|d| d.join(file))
@@ -245,7 +226,6 @@ pub fn default_model(dir: &str, file: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Periksa kelengkapan checkpoint, mengikuti prioritas indeks shard pada loader.
 pub fn validate_qwen_dir(dir: &Path) -> Result<(), String> {
     for file in ["config.json", "tokenizer.json"] {
         if !dir.join(file).is_file() {
@@ -276,7 +256,6 @@ pub fn validate_qwen_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Lokasi folder checkpoint Qwen3-ASR bawaan yang lengkap.
 pub fn default_model_dir(dir: &str) -> Option<PathBuf> {
     model_candidates(dir).find(|p| validate_qwen_dir(p).is_ok())
 }
@@ -319,7 +298,6 @@ mod tests {
             br#"{"weight_map":{"a":"first.safetensors","b":"second.safetensors"}}"#,
         )
         .unwrap();
-        // Indeks mengalahkan file tunggal, sama seperti loader.
         assert!(validate_qwen_dir(&dir).is_err());
         fs::remove_file(dir.join("model.safetensors")).unwrap();
         fs::write(dir.join("first.safetensors"), b"a").unwrap();
@@ -393,7 +371,6 @@ mod tests {
         assert_eq!(config.shortcut, "Ctrl+Alt+Space");
         assert!(config.close_to_tray);
         assert!(!config.auto_startup);
-        // Field lama dari versi sebelumnya diabaikan.
         let config: Config = serde_json::from_str(r#"{"close_hint_shown":true}"#).unwrap();
         assert!(config.close_to_tray);
         assert!(!config.auto_startup);

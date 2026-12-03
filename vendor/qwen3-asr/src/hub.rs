@@ -6,7 +6,6 @@ pub(crate) fn hf_url(model_id: &str, filename: &str) -> String {
     format!("https://huggingface.co/{}/resolve/main/{}", model_id, filename)
 }
 
-/// Make a GET request; returns `None` on 404, error on other failures.
 pub(crate) fn hf_try_get(url: &str) -> anyhow::Result<Option<reqwest::blocking::Response>> {
     let client = reqwest::blocking::Client::builder().timeout(None).build()?;
     let mut b = client.get(url);
@@ -23,14 +22,12 @@ pub(crate) fn hf_try_get(url: &str) -> anyhow::Result<Option<reqwest::blocking::
     Ok(Some(resp))
 }
 
-/// GET a URL and return the full body as bytes.
 pub(crate) fn hf_get_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
     hf_try_get(url)?
         .ok_or_else(|| anyhow::anyhow!("404: {}", url))
         .and_then(|r| Ok(r.bytes()?.to_vec()))
 }
 
-/// Stream a URL to a file, printing progress to stderr.
 pub(crate) fn hf_stream_to_file(url: &str, path: &std::path::Path) -> anyhow::Result<()> {
     use std::io::{Read, Write};
     info!("Downloading {}", url);
@@ -56,25 +53,16 @@ pub(crate) fn hf_stream_to_file(url: &str, path: &std::path::Path) -> anyhow::Re
     Ok(())
 }
 
-/// Ensure model files for `model_id` exist under `cache_dir` and return the
-/// model directory path.  Downloads from HuggingFace only when needed.
-///
-/// Cache layout: `{cache_dir}/{model_id.replace('/', '--')}/`
-/// A `.complete` marker file signals that all files are present. If the
-/// directory exists but `.complete` is missing (interrupted download), the
-/// directory is removed and the download restarts.
 pub(crate) fn ensure_model_cached(model_id: &str, cache_dir: &Path) -> anyhow::Result<std::path::PathBuf> {
     let sanitized = model_id.replace('/', "--");
     let model_dir = cache_dir.join(&sanitized);
     let marker = model_dir.join(".complete");
 
-    // Fast path: already downloaded.
     if marker.exists() {
         info!("Using cached model at {}", model_dir.display());
         return Ok(model_dir);
     }
 
-    // Partial / interrupted download — remove and restart.
     if model_dir.exists() {
         info!("Removing incomplete download at {}", model_dir.display());
         std::fs::remove_dir_all(&model_dir)?;
@@ -83,12 +71,10 @@ pub(crate) fn ensure_model_cached(model_id: &str, cache_dir: &Path) -> anyhow::R
     info!("Downloading '{}' from HuggingFace to {}…", model_id, model_dir.display());
     std::fs::create_dir_all(&model_dir)?;
 
-    // config.json
     let config_bytes = hf_get_bytes(&hf_url(model_id, "config.json"))
         .context("download config.json")?;
     std::fs::write(model_dir.join("config.json"), &config_bytes)?;
 
-    // Weights: check for sharded index first.
     if let Some(resp) = hf_try_get(&hf_url(model_id, "model.safetensors.index.json"))? {
         let index_text = resp.text()?;
         std::fs::write(model_dir.join("model.safetensors.index.json"), &index_text)?;
@@ -113,8 +99,6 @@ pub(crate) fn ensure_model_cached(model_id: &str, cache_dir: &Path) -> anyhow::R
         .context("download model.safetensors")?;
     }
 
-    // Tokenizer: Qwen3-ASR ships tokenizer_config.json (with added_tokens_decoder)
-    // but not tokenizer.json. Reconstruct from vocab.json + merges.txt + config.
     let tok_config = String::from_utf8(
         hf_get_bytes(&hf_url(model_id, "tokenizer_config.json"))
             .context("download tokenizer_config.json")?,
@@ -128,16 +112,12 @@ pub(crate) fn ensure_model_cached(model_id: &str, cache_dir: &Path) -> anyhow::R
     let tok_json = build_qwen3_tokenizer_json(&vocab, &merges, &tok_config)?;
     std::fs::write(model_dir.join("tokenizer.json"), tok_json)?;
 
-    // Mark download as complete.
     std::fs::write(&marker, b"")?;
     info!("Download complete, cached at {}", model_dir.display());
 
     Ok(model_dir)
 }
 
-/// Build the Qwen3 tokenizer JSON from vocab.json, merges.txt, and tokenizer_config.json.
-/// The added_tokens list is derived from tokenizer_config.json's added_tokens_decoder field,
-/// so no special tokens need to be hardcoded here.
 fn build_qwen3_tokenizer_json(vocab: &str, merges: &str, tok_config: &str) -> anyhow::Result<Vec<u8>> {
     let vocab_val: serde_json::Value = serde_json::from_str(vocab)?;
     let merges_vec: Vec<&str> = merges
@@ -145,7 +125,6 @@ fn build_qwen3_tokenizer_json(vocab: &str, merges: &str, tok_config: &str) -> an
         .filter(|l| !l.starts_with('#') && !l.is_empty())
         .collect();
 
-    // Build added_tokens from tokenizer_config.json's added_tokens_decoder.
     let tok_cfg: serde_json::Value = serde_json::from_str(tok_config)?;
     let mut added_tokens: Vec<serde_json::Value> = Vec::new();
     if let Some(decoder_map) = tok_cfg["added_tokens_decoder"].as_object() {

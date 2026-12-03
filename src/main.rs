@@ -19,7 +19,6 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::Duration;
 use theme::*;
 
-/// Kondisi lintas thread untuk handler tray/hotkey.
 struct Window {
     hwnd: AtomicIsize,
     quitting: AtomicBool,
@@ -40,9 +39,7 @@ struct App {
     _activation: Option<windows::Activation>,
     config: Config,
     config_path: Option<PathBuf>,
-    /// Error config rusak; selama ada, config tidak ditulis agar file lama tidak tertimpa.
     config_error: String,
-    /// Mesin yang dipilih di kartu Model (disimpan ke config saat Muat model).
     engine: Engine,
     asr: Option<PathBuf>,
     qwen: Option<PathBuf>,
@@ -64,9 +61,7 @@ struct App {
     result_flash: Option<std::time::Instant>,
     copy_flash: Option<std::time::Instant>,
     form_changed: Option<std::time::Instant>,
-    /// Tinggi alami isi kartu per baris/kolom dari frame sebelumnya, agar kartu sebaris sama tinggi.
     rows: [[f32; 2]; 2],
-    /// Tampilkan scrollbar bodi hanya bila tinggi isi melampaui batas layar/viewport.
     body_overflows: bool,
 }
 
@@ -84,7 +79,6 @@ impl App {
             window.hwnd.store(h.hwnd.get(), Ordering::SeqCst);
         }
         let start_in_tray = std::env::args_os().any(|arg| arg == "--tray");
-        // Saat masuk tray, sembunyikan frame pertama yang ditampilkan Glow.
         let startup = if start_in_tray {
             windows::StartupWindow::new(
                 window.hwnd.load(Ordering::SeqCst),
@@ -108,7 +102,6 @@ impl App {
             ),
         };
 
-        // Handler hotkey/tray berjalan di message loop thread utama, juga saat jendela tersembunyi.
         let tx = core.tx.clone();
         let hotkeys = windows::Hotkeys::new(move |pressed| {
             let _ = tx.send(Cmd::Hotkey(pressed));
@@ -125,7 +118,6 @@ impl App {
             }
             windows::TrayAction::Quit => {
                 win.quitting.store(true, Ordering::SeqCst);
-                // Tampilkan jendela agar event loop memproses penutupan.
                 windows::show_window(win.hwnd.load(Ordering::SeqCst));
                 ctx.request_repaint();
             }
@@ -225,7 +217,6 @@ impl App {
         app
     }
 
-    /// Model ASR untuk mesin yang sedang dipilih.
     fn selected_asr(&self) -> Option<PathBuf> {
         match self.engine {
             Engine::Whisper => self.asr.clone(),
@@ -339,7 +330,6 @@ impl App {
 
     fn screen(&mut self, root: &mut Ui) {
         let phase = self.core.status().phase;
-        // Jika dikte dimulai lewat shortcut saat di Pengaturan, kembali ke kartu Dikte agar status terlihat.
         if self.settings_open && dictation_expanded(phase) {
             self.set_settings_open(false);
         }
@@ -368,13 +358,11 @@ impl App {
             rect.bottom(),
             egui::Stroke::new(1.0, BORDER),
         );
-        // Margin berada dalam area gulir agar garis kartu tidak terpotong batas klip saat pembulatan piksel.
         let body = egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::ZERO))
             .show(root, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt(("body", self.settings_open))
-                    // Sembunyikan scrollbar saat tinggi jendela masih menyesuaikan isi agar tidak berkedip.
                     .scroll_bar_visibility(if self.body_overflows {
                         egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
                     } else {
@@ -401,7 +389,6 @@ impl App {
         let viewport = root.ctx().content_rect();
         let scroll = body.inner;
         let scale = root.ctx().pixels_per_point();
-        // Ukur seluruh isi meski terpotong, lalu bulatkan sekali ke piksel fisik.
         let height = scroll.inner_rect.top() - viewport.top() + scroll.content_size.y;
         let height = (height * scale).round() / scale;
         let (maximized, minimized) = root.input(|i| {
@@ -513,7 +500,6 @@ impl App {
                 };
                 let animated_tint =
                     animate_color(ui.ctx(), ui.scope_id().with("model_tint"), tint, STATE_ANIM);
-                // Sisakan lebar pil model sebelum menggambar status dalam layout kanan-ke-kiri.
                 let model_width = ui
                     .painter()
                     .layout_no_wrap(model.clone(), medium(12.5), tint)
@@ -552,7 +538,6 @@ impl App {
         let dt = now.duration_since(self.level_time).as_secs_f32();
         self.level_time = now;
         if let Some(level) = &st.level {
-            // Peak meluruh perlahan agar meter terbaca.
             self.level = audio::take_level(level).max(self.level * (-dt / 0.3).exp());
         } else {
             self.level = 0.0;
@@ -875,7 +860,6 @@ impl App {
                     }
                 },
             );
-            // Perbarui daftar mikrofon setiap kali dropdown dibuka.
             if response.clicked() {
                 self.refresh_mics();
             }
@@ -1599,12 +1583,10 @@ impl App {
                 self.config.shortcut = self.shortcut_input.trim().to_owned();
                 self.save_config();
             }
-            // Shortcut lama tetap terdaftar.
             Err(e) => self.shortcut_error = e,
         }
     }
 
-    /// Baris utama: kartu Dikte melebar penuh saat merekam/memproses, lalu kembali dua kolom saat idle.
     fn main_row(&mut self, ui: &mut Ui) {
         let phase = self.core.status().phase;
         let expand = animate_bool_ease(
@@ -1656,7 +1638,6 @@ impl App {
                     ))
                     .layout(Layout::top_down(Align::Min)),
             );
-            // Kunci lebar layout kartu hasil dan potong dengan clip_rect agar teks tidak membungkus ulang saat meluncur.
             let clip = ui.clip_rect().intersect(egui::Rect::from_min_max(
                 egui::pos2(right_left - 1.0, ui.clip_rect().top()),
                 egui::pos2(origin.x + total_width + 1.0, ui.clip_rect().bottom()),
@@ -1689,7 +1670,6 @@ impl App {
         }
     }
 
-    /// Satu baris dua kolom; kedua kartu disamakan tingginya memakai ukuran frame sebelumnya.
     fn row(
         &mut self,
         ui: &mut Ui,
@@ -1715,10 +1695,7 @@ impl App {
             for (col, (ui, add)) in [(l, left), (r, right)].into_iter().enumerate() {
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    // Harus sebelum isi: set_min_height di egui dihitung dari kursor saat ini.
                     ui.set_min_height(target);
-                    // Tinggi scope = tinggi isi saja, tidak terpengaruh set_min_height.
-                    // Kolom egui memakai layout justified; tanpa ini teks label ikut rata kanan-kiri.
                     heights[col] = ui
                         .with_layout(Layout::top_down(Align::Min), |ui| add(self, ui))
                         .response
@@ -1754,8 +1731,6 @@ fn main_row_layout(total_width: f32, gap: f32, expand: f32) -> MainRowLayout {
     let expand = expand.clamp(0.0, 1.0);
     let col_width = ((total_width - gap) / 2.0).max(0.0);
     let dict_width = egui::lerp(col_width..=total_width, expand);
-    // 36 pt = margin kiri+kanan `card()` (18 pt × 2). Lebar tombol dikunci ke ukuran dua kolom
-    // agar tombol tetap kompak di kiri saat kartu melebar penuh.
     let button_width = ((col_width - 36.0 - gap) / 2.0).max(0.0);
     let right_x_offset = dict_width + gap;
     let result_alpha = (1.0 - expand * 1.35).clamp(0.0, 1.0);
@@ -1876,7 +1851,6 @@ fn phase_label(phase: Phase, english: bool) -> &'static str {
     }
 }
 
-/// Shortcut ditampilkan sebagai keycap.
 fn keycap(ui: &mut Ui, text: &str) {
     egui::Frame::new()
         .fill(RAISED)
@@ -1890,7 +1864,6 @@ fn keycap(ui: &mut Ui, text: &str) {
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Keyboard, true, text));
 }
 
-/// Indikator rekaman live (merah berdenyut), terpisah dari tombol utama.
 fn rec_indicator(ui: &mut Ui) {
     let t = ui.input(|i| i.time) as f32;
     let pulse = 0.55 + 0.45 * (t * 4.0).sin().abs();
@@ -1903,7 +1876,6 @@ fn rec_indicator(ui: &mut Ui) {
 }
 
 fn meter_fraction(level: f32) -> f32 {
-    // Skala visual -60..-24 dBFS agar suara kuat memenuhi meter tanpa perlu clipping.
     let db = if level > 0.0 {
         20.0 * level.log10()
     } else {
@@ -1935,7 +1907,6 @@ fn dictation_notice(phase: Phase, error: &str, note: &str, english: bool) -> Opt
 }
 
 fn dictation_feedback(ui: &mut Ui, phase: Phase, level: f32, notice: Option<&str>) {
-    // Slot ini mencakup meter 4 pt dan ruang 18 pt di kedua sisinya.
     let (slot, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), 40.0), egui::Sense::hover());
     if let Some(text) = notice {
@@ -2117,7 +2088,6 @@ enum Pick {
     Folder,
 }
 
-/// `default` = nama file/folder bawaan di `models\`, dipakai sebagai petunjuk bila belum ada.
 fn model_field(
     ui: &mut Ui,
     label: &str,
@@ -2214,7 +2184,6 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.window.open_requested.swap(false, Ordering::SeqCst) {
             let hwnd = self.window.hwnd.load(Ordering::SeqCst);
-            // Tunggu satu frame lengkap sebelum DWM menampilkan kembali jendela.
             if self.startup.is_none() {
                 self.startup = windows::StartupWindow::new(hwnd, ctx.cumulative_frame_nr());
             }
@@ -2276,7 +2245,6 @@ fn main() -> eframe::Result {
                 .with_resizable(false)
                 .with_maximize_button(false)
                 .with_decorations(false)
-                // Tray memakai SW_HIDE; taskbar tetap aktif saat jendela dibuka kembali.
                 .with_taskbar(true)
                 .with_icon(theme::icon()),
             renderer: eframe::Renderer::Glow,

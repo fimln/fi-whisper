@@ -17,7 +17,6 @@ pub fn animate_bool_ease(ctx: &egui::Context, id: egui::Id, value: bool, duratio
     ctx.animate_bool_with_time_and_easing(id, value, duration, egui::emath::easing::cubic_out)
 }
 
-/// Interpolasi warna di ruang linier Rgba agar transisi status tidak menggelap di tengah.
 pub fn animate_color(ctx: &egui::Context, id: egui::Id, target: Color32, duration: f32) -> Color32 {
     let target = egui::Rgba::from(target).to_array();
     let channels = std::array::from_fn::<_, 4, _>(|i| {
@@ -44,7 +43,6 @@ fn motion(ui: &Ui, response: &Response, enabled: bool) -> (f32, f32) {
     )
 }
 
-/// Widget bawaan digambar sebelum respons tersedia, jadi pakai interaksi frame sebelumnya.
 pub fn interactive(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> Response) -> Response {
     let id = ui.next_auto_id().with("interaction");
     let previous = ui
@@ -65,7 +63,6 @@ pub fn interactive(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> Response) -> Respon
     );
     let response = ui
         .scope(|ui| {
-            // Di dalam popup/menu (ScrollArea dropdown), expansion memotong border 1 px dan menggeser tepi item.
             let in_popup = ui
                 .stack()
                 .iter()
@@ -132,7 +129,6 @@ pub fn combo(
             })
             .truncate()
             .popup_style(egui::style::StyleModifier::new(|style| {
-                // Pindahkan 1 pt margin ke dalam ScrollArea agar border item tidak terpotong batas klip.
                 style.spacing.menu_margin = Margin::same(5);
                 style.spacing.scroll.content_margin = Margin::same(1);
             }))
@@ -144,36 +140,26 @@ pub fn combo(
     })
 }
 
-// Fondasi
 pub const BG: Color32 = Color32::from_gray(12);
 pub const SURFACE: Color32 = Color32::from_gray(20);
 pub const RAISED: Color32 = Color32::from_gray(28);
 pub const BORDER: Color32 = Color32::from_gray(42);
-/// Area inset (hasil, input) memakai warna background agar tampak "masuk" ke dalam card.
 pub const INPUT: Color32 = Color32::from_gray(10);
-// Aksen
 pub const ACCENT: Color32 = Color32::from_rgb(0xF5, 0x9E, 0x0B);
 pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0xFB, 0xBF, 0x24);
 pub const ACCENT_ACTIVE: Color32 = Color32::from_rgb(0xD9, 0x77, 0x06);
-/// rgba(245, 158, 11, 0.12); dipakai untuk badge, highlight, dan glow.
 pub const ACCENT_TINT: Color32 = Color32::from_rgba_unmultiplied_const(0xF5, 0x9E, 0x0B, 31);
 pub const ACCENT_BORDER: Color32 = Color32::from_rgb(0x78, 0x35, 0x0F);
-// Teks
 pub const TEXT: Color32 = Color32::from_gray(245);
 pub const SECONDARY: Color32 = Color32::from_gray(175);
 pub const MUTED: Color32 = Color32::from_gray(112);
 pub const ON_ACCENT: Color32 = Color32::from_rgb(26, 17, 0);
-// Status
 pub const DANGER: Color32 = Color32::from_rgb(0xEF, 0x44, 0x44);
 pub const SUCCESS: Color32 = Color32::from_rgb(0x10, 0xB9, 0x81);
-/// Peringatan memakai amber terang agar beda dari aksi utama tetapi tetap dalam palet.
 pub const WARN: Color32 = ACCENT_HOVER;
-/// Warna pil tautan beranda, dibedakan dari versi (indigo) dan hijau (status).
 pub const LINK_HOME: Color32 = Color32::from_rgb(0x38, 0xBD, 0xF8);
-/// Warna pil tautan versi/GitHub di header: indigo lembut untuk rilis stabil.
 pub const LINK_VERSION: Color32 = Color32::from_rgb(0x81, 0x8C, 0xF8);
 
-/// Logo 128×128 RGBA (dibuat oleh `cargo xtask make-logo`).
 pub const LOGO_SIZE: usize = 128;
 pub const LOGO_RGBA: &[u8] = include_bytes!("../assets/logo-128.rgba");
 
@@ -241,7 +227,6 @@ impl Icons {
     }
 }
 
-/// Pil berbentuk `badge` yang bisa diklik: ikon (dan teks opsional) dengan warna `color`.
 fn pill(ui: &mut Ui, icon: &egui::TextureHandle, text: Option<&str>, color: Color32) -> Response {
     let mut frame = Frame::new()
         .fill(color.gamma_multiply(0.14))
@@ -255,7 +240,6 @@ fn pill(ui: &mut Ui, icon: &egui::TextureHandle, text: Option<&str>, color: Colo
     {
         let ui = &mut frame.content_ui;
         ui.spacing_mut().item_spacing.x = 6.0;
-        // Induknya right_to_left (header): teks ditambahkan dulu agar ikon tampil di kiri.
         if let Some(text) = text {
             ui.label(RichText::new(text).font(medium(12.5)).color(color));
         }
@@ -272,7 +256,6 @@ fn pill(ui: &mut Ui, icon: &egui::TextureHandle, text: Option<&str>, color: Colo
     response
 }
 
-/// Pil tautan: membuka `url` di browser.
 pub fn link_badge(
     ui: &mut Ui,
     icon: &egui::TextureHandle,
@@ -287,7 +270,6 @@ pub fn link_badge(
     }
 }
 
-/// Pil kontrol jendela (minimize/close) dengan gaya yang sama seperti `link_badge`.
 pub fn window_badge(ui: &mut Ui, icon: &egui::TextureHandle, color: Color32, label: &str) -> bool {
     let response = pill(ui, icon, None, color).on_hover_text(label);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
@@ -331,7 +313,6 @@ pub fn install(ctx: &egui::Context) {
         .unwrap()
         .insert(0, "mono".into());
     ctx.set_fonts(fonts);
-    // Jendela tanpa dekorasi memakai tema sendiri; hindari SetTheme native saat frame pertama.
     ctx.options_mut(|options| options.sync_window_theme = false);
     ctx.set_theme(egui::Theme::Dark);
     ctx.style_mut_of(egui::Theme::Dark, |style| {
@@ -351,7 +332,6 @@ pub fn install(ctx: &egui::Context) {
         style.spacing.scroll = egui::style::ScrollStyle::thin();
         let v = &mut style.visuals;
         v.panel_fill = BG;
-        // Dropdown/popup memakai surface elevated.
         v.window_fill = RAISED;
         v.window_stroke = Stroke::new(1.0, BORDER);
         v.window_corner_radius = CornerRadius::same(10);
@@ -370,7 +350,6 @@ pub fn install(ctx: &egui::Context) {
         v.hyperlink_color = ACCENT;
         v.weak_text_color = Some(SECONDARY);
         v.override_text_color = None;
-        // Highlight/selection: tint amber dengan teks amber terang (juga item dropdown terpilih).
         v.selection.bg_fill = ACCENT_TINT;
         v.selection.stroke = Stroke::new(1.0, ACCENT_HOVER);
         v.error_fg_color = DANGER;
@@ -396,7 +375,6 @@ pub fn install(ctx: &egui::Context) {
             state.corner_radius = CornerRadius::same(8);
             state.expansion = 0.0;
         }
-        // Label non-interaktif memakai TEXT; ikon/garis pemisah memakai border.
         v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
     });
 }
@@ -409,7 +387,6 @@ pub fn card() -> Frame {
         .inner_margin(Margin::same(18))
 }
 
-/// Area inset di dalam card (hasil transkripsi, input).
 pub fn inset(focused: bool) -> Frame {
     Frame::new()
         .fill(INPUT)
@@ -432,7 +409,6 @@ pub fn field_label(ui: &mut Ui, text: &str) {
 
 pub const BADGE_PADDING: i8 = 13;
 
-/// Pil status: latar tint dengan teks berwarna.
 pub fn status_badge(ui: &mut Ui, text: &str, color: Color32, background: Color32) {
     Frame::new()
         .fill(background.gamma_multiply(0.14))
@@ -447,7 +423,6 @@ pub fn status_badge(ui: &mut Ui, text: &str, color: Color32, background: Color32
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Status, true, text));
 }
 
-/// Input satu baris dengan bingkai inset dan highlight aksen saat hover/fokus.
 pub fn text_field(
     ui: &mut Ui,
     id_salt: &str,
@@ -498,7 +473,6 @@ pub fn text_field(
 
 const ACTION_HEIGHT: f32 = 34.0;
 
-/// Kedua tombol dikte memakai bingkai egui yang sama dan animasi hover/tekan di setiap keadaan.
 pub fn dictation_button(
     ui: &mut Ui,
     enabled: bool,
@@ -539,7 +513,6 @@ pub fn dictation_button(
     .inner
 }
 
-/// Tombol sekunder; saat `accent` aktif, memakai latar tint amber untuk menonjolkan perubahan.
 pub fn action_button(
     ui: &mut Ui,
     enabled: bool,
@@ -576,7 +549,6 @@ pub fn action_button(
     .inner
 }
 
-/// Tombol sekunder dengan ukuran yang sejajar dengan tombol utama.
 pub fn secondary(ui: &mut Ui, enabled: bool, text: &str) -> Response {
     action_button(ui, enabled, false, 0.0, text)
 }
@@ -643,7 +615,6 @@ mod tests {
         assert_eq!(frame(vec![], false).1, RAISED);
         assert!(!frame(vec![button(true), button(false)], false).2);
 
-        // Pastikan tombol dikte primer (amber) dan sekunder beranimasi hover tanpa menggeser layout.
         use egui::epaint::Shape;
         for (fill, idle, hovered) in [(Some(ACCENT), ACCENT, ACCENT_HOVER), (None, RAISED, BORDER)]
         {

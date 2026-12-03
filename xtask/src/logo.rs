@@ -9,7 +9,7 @@ use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg::{self, fontdb};
 
 const SIZE: u32 = 512;
-const SS: u32 = 4; // supersampling untuk tepi halus
+const SS: u32 = 4;
 const ICO_SIZES: &[u32] = &[16, 24, 32, 48, 64, 128, 256];
 const OCTICONS: &[&str] = &["mark-github-24", "home-fill-24", "dash-24", "x-24"];
 
@@ -34,7 +34,6 @@ pub fn run(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Octicons (MIT, assets/icons) dirender jadi RGBA 64x64 putih; diwarnai saat runtime.
 fn render_icons(assets: &Path) -> Result<(), String> {
     let icons_dir = assets.join("icons");
     let opts = usvg::Options::default();
@@ -61,7 +60,6 @@ fn render_icons(assets: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Membuat logo 512x512: kotak bulat gradien diagonal amber dengan teks "fi" gelap.
 fn render_logo(root: &Path) -> Result<RgbaImage, String> {
     let s = (SIZE * SS) as f32;
     let margin = (10 * SS) as f32;
@@ -91,7 +89,6 @@ fn render_logo(root: &Path) -> Result<RgbaImage, String> {
         ..usvg::Options::default()
     };
 
-    // Ukur bounding box visual "fi" agar posisinya terpusat secara optik seperti Pillow textbbox.
     let probe_svg = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{s}" height="{s}">
              <text x="0" y="0" font-family="{family}" font-weight="{weight}" font-size="{font_size}">fi</text>
@@ -162,7 +159,6 @@ fn unpremultiply(premul: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Menulis kontainer ICO multi-ukuran berisi frame PNG (didukung Windows Vista+).
 fn build_ico(source: &RgbaImage, sizes: &[u32]) -> Result<Vec<u8>, String> {
     let mut frames = Vec::with_capacity(sizes.len());
     for &size in sizes {
@@ -176,7 +172,6 @@ fn build_ico(source: &RgbaImage, sizes: &[u32]) -> Result<Vec<u8>, String> {
 
     let count = u16::try_from(frames.len()).map_err(|_| "terlalu banyak frame ICO".to_string())?;
     let mut out = Vec::new();
-    // Header ICONDIR: reserved (0), type (1 = ICO), count.
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&1u16.to_le_bytes());
     out.extend_from_slice(&count.to_le_bytes());
@@ -186,12 +181,12 @@ fn build_ico(source: &RgbaImage, sizes: &[u32]) -> Result<Vec<u8>, String> {
         let dim_byte = if *size >= 256 { 0u8 } else { *size as u8 };
         let byte_len =
             u32::try_from(data.len()).map_err(|_| "frame ICO terlalu besar".to_string())?;
-        out.push(dim_byte); // width
-        out.push(dim_byte); // height
-        out.push(0); // color palette
-        out.push(0); // reserved
-        out.extend_from_slice(&1u16.to_le_bytes()); // color planes
-        out.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
+        out.push(dim_byte);
+        out.push(dim_byte);
+        out.push(0);
+        out.push(0);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
         out.extend_from_slice(&byte_len.to_le_bytes());
         out.extend_from_slice(&offset.to_le_bytes());
         offset += byte_len;
@@ -219,7 +214,7 @@ mod tests {
         let bytes = build_ico(&img, &[16, 256]).unwrap();
         assert_eq!(&bytes[0..6], &[0, 0, 1, 0, 2, 0]);
         assert_eq!(bytes[6], 16);
-        assert_eq!(bytes[22], 0); // 256 disimpan sebagai 0 di ICO
+        assert_eq!(bytes[22], 0);
         let first_offset =
             u32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]) as usize;
         assert_eq!(first_offset, 6 + 32);

@@ -1,5 +1,3 @@
-//! Worker tunggal yang memiliki model ASR dan VAD; model dimuat sekali dan dipakai ulang.
-
 use crate::config::{Engine, Language};
 use std::ffi::{CStr, c_char, c_void};
 use std::panic::{self, AssertUnwindSafe};
@@ -14,11 +12,10 @@ use whisper_rs::{
     WhisperVadContext, WhisperVadContextParams, WhisperVadParams,
 };
 
-const SAMPLES_PER_CS: f32 = 160.0; // 16 kHz, timestamp VAD dalam centidetik
-const RANGE_PAD: usize = 3_200; // 200 ms padding di awal/akhir rentang ucapan
-const MIN_ASR: usize = 16_000; // whisper.cpp kurang stabil untuk audio < 1 detik
-const NO_SPEECH_MAX: f32 = 0.6; // sama dengan no_speech_thold bawaan Whisper
-/// Batas token keluaran Qwen3-ASR; 2 menit ucapan cepat < ~800 token.
+const SAMPLES_PER_CS: f32 = 160.0;
+const RANGE_PAD: usize = 3_200;
+const MIN_ASR: usize = 16_000;
+const NO_SPEECH_MAX: f32 = 0.6;
 const QWEN_MAX_TOKENS: usize = 1024;
 
 pub enum Job {
@@ -34,7 +31,6 @@ pub enum Job {
         language: Language,
         vocabulary: String,
     },
-    /// Mensimulasikan panic di thread worker.
     #[cfg(test)]
     Panic,
     #[cfg(test)]
@@ -44,7 +40,6 @@ pub enum Job {
     },
 }
 
-/// Job tidak terkirim karena thread worker sudah berhenti.
 #[derive(Debug)]
 pub struct WorkerGone;
 
@@ -78,13 +73,11 @@ pub enum Event {
         outcome: Outcome,
         timing: Timing,
     },
-    /// Thread worker panic dan berhenti; model ikut hilang.
     Crashed(String),
 }
 
 pub struct Worker {
     jobs: mpsc::Sender<Job>,
-    /// Sesi dengan ID <= nilai ini dibatalkan; dibaca abort callback whisper.cpp.
     cancelled: Arc<AtomicU64>,
     thread: Option<thread::JoinHandle<()>>,
     done: mpsc::Receiver<()>,
@@ -99,7 +92,6 @@ impl Worker {
         let thread = thread::Builder::new()
             .name("fi-whisper-asr".into())
             .spawn(move || {
-                // `rx` ikut di-drop saat unwind, jadi `send` berikutnya langsung gagal.
                 let result = panic::catch_unwind(AssertUnwindSafe(|| run(rx, flag, &events)));
                 if let Err(payload) = result {
                     events(Event::Crashed(panic_message(&*payload)));
@@ -128,8 +120,6 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.cancel(u64::MAX);
         let _ = self.jobs.send(Job::Shutdown);
-        // Native/CUDA yang macet tidak boleh menahan penutupan aplikasi selamanya.
-        // Controller melarang penggantian worker yang masih menjalankan job timeout.
         if let Some(thread) = self.thread.take()
             && self.done.recv_timeout(Duration::from_secs(2)).is_ok()
         {
@@ -145,12 +135,10 @@ struct Models {
 
 enum Asr {
     Whisper(WhisperAsr),
-    // Di-box: struct model candle jauh lebih besar dari handle whisper.cpp.
     Qwen(Box<qwen3_asr::AsrInference>),
 }
 
 struct WhisperAsr {
-    // `state` harus di-drop sebelum context.
     state: WhisperState,
     ctx: WhisperContext,
 }
@@ -175,7 +163,6 @@ fn run(rx: mpsc::Receiver<Job>, cancelled: Arc<AtomicU64>, events: &impl Fn(Even
             Job::Load { engine, asr, vad } => {
                 let started = Instant::now();
                 take_log();
-                // Lepas VRAM sebelum alokasi model baru, termasuk saat muat ulang.
                 let had_models = models.take().is_some();
                 if engine.is_cloud() {
                     if had_models {
@@ -254,7 +241,6 @@ fn run(rx: mpsc::Receiver<Job>, cancelled: Arc<AtomicU64>, events: &impl Fn(Even
     }
 }
 
-/// Hancurkan primary context CUDA setelah semua handle model di-drop agar proses keluar dari daftar aktif GPU.
 fn reset_cuda_device() {
     #[cfg(feature = "cuda")]
     unsafe {
@@ -270,7 +256,6 @@ fn path_str(path: &Path) -> Result<&str, String> {
         .ok_or_else(|| format!("Path model tidak valid: {}", path.display()))
 }
 
-/// Mengembalikan model dan, untuk Qwen3-ASR, ringkasan backend (Whisper memakai log ggml).
 fn load(
     engine: Engine,
     asr: &Path,
@@ -331,7 +316,6 @@ fn load_qwen(dir: &Path) -> Result<(qwen3_asr::AsrInference, String), String> {
             reset_cuda_device();
             format!("CPU, CUDA gagal: {}", short_error(&e))
         }
-        // cudarc panik bila DLL NVRTC/cuRAND/cuBLAS tidak ditemukan.
         Err(_) => {
             reset_cuda_device();
             "CPU, runtime CUDA tidak lengkap".into()
@@ -344,9 +328,6 @@ fn load_qwen(dir: &Path) -> Result<(qwen3_asr::AsrInference, String), String> {
     Ok((model, cpu_note))
 }
 
-/// Muat di GPU lalu jalankan satu inferensi pendek. Kernel candle di-JIT dari PTX saat pertama
-/// dipakai; driver yang lebih lama dari toolkit build menolaknya, jadi diuji di sini (sekaligus
-/// pemanasan) agar pemanggil bisa jatuh ke CPU.
 #[cfg(feature = "qwen-cuda")]
 fn load_qwen_cuda(dir: &Path) -> Result<qwen3_asr::AsrInference, String> {
     let device = candle_core::Device::new_cuda(0).map_err(|e| e.to_string())?;
@@ -358,7 +339,6 @@ fn load_qwen_cuda(dir: &Path) -> Result<qwen3_asr::AsrInference, String> {
     Ok(model)
 }
 
-/// Potong pesan error panjang (mis. dari driver CUDA) untuk badge.
 #[cfg_attr(not(feature = "qwen-cuda"), allow(dead_code))]
 fn short_error(e: &str) -> String {
     let e = e.rsplit_once("DriverError(").map_or(e, |(_, r)| r);
@@ -366,7 +346,6 @@ fn short_error(e: &str) -> String {
     e.split([',', '(']).next().unwrap_or(&e).trim().to_owned()
 }
 
-/// Rentang dari ucapan pertama sampai terakhir (jeda di tengah dipertahankan), plus padding.
 pub fn speech_range(segments: &[(f32, f32)], len: usize) -> Option<(usize, usize)> {
     let first = segments.first()?.0;
     let last = segments.iter().map(|s| s.1).fold(first, f32::max);
@@ -446,8 +425,6 @@ fn run_whisper(
             .ctx
             .tokenize(vocabulary, vocabulary.len() + 1)
             .map_err(|e| e.to_string())?;
-        // set_initial_prompt pada whisper-rs 0.16 membocorkan CString per panggilan.
-        // Token dipinjam selama full(); whisper.cpp membatasi panjang konteks.
         params.set_tokens(&tokens);
     }
     params.set_n_threads(threads);
@@ -460,13 +437,10 @@ fn run_whisper(
     params.set_print_realtime(false);
     params.set_print_timestamps(false);
     params.set_suppress_nst(true);
-    // set_abort_callback_safe di whisper-rs 0.16 membaca user_data dengan tipe yang salah
-    // (Box<dyn FnMut> dibaca sebagai F) sehingga encode bisa dibatalkan acak; pakai callback raw.
     let abort = AbortData {
         cancelled: cancelled.clone(),
         session,
     };
-    // SAFETY: `abort` hidup sampai `full` selesai; callback hanya membaca atomic.
     unsafe {
         params.set_abort_callback(Some(abort_callback));
         params.set_abort_callback_user_data(&abort as *const AbortData as *mut c_void);
@@ -475,8 +449,6 @@ fn run_whisper(
     let result = w.state.full(params, audio);
     drop(abort);
     result.map_err(|e| e.to_string())?;
-    // Segmen yang menurut model kemungkinan besar bukan ucapan dibuang; ini menahan halusinasi
-    // umum Whisper (mis. "Terima kasih.") pada noise singkat yang lolos VAD.
     Ok(join_segments(w.state.as_iter().filter_map(|s| {
         (s.no_speech_probability() < NO_SPEECH_MAX)
             .then(|| s.to_str_lossy().ok().map(|t| t.into_owned()))
@@ -506,8 +478,6 @@ fn run_qwen(
     Ok(clean_qwen_text(&result.text))
 }
 
-/// Buang sisa penanda format Qwen3-ASR (`language X<asr_text>`) bila tokenizer tidak
-/// menganggapnya token spesial, lalu rapikan whitespace.
 pub fn clean_qwen_text(raw: &str) -> String {
     let text = raw.rsplit_once("<asr_text>").map_or(raw, |(_, t)| t);
     join_segments([text.to_owned()])
@@ -519,12 +489,10 @@ struct AbortData {
 }
 
 unsafe extern "C" fn abort_callback(user_data: *mut c_void) -> bool {
-    // SAFETY: user_data menunjuk ke AbortData yang hidup selama whisper_full.
     let data = unsafe { &*(user_data as *const AbortData) };
     data.cancelled.load(Ordering::SeqCst) >= data.session
 }
 
-/// Gabungkan segmen dengan satu spasi dan rapikan whitespace; tidak menghapus kata.
 pub fn join_segments(segments: impl IntoIterator<Item = String>) -> String {
     let mut out = String::new();
     for seg in segments {
@@ -537,8 +505,6 @@ pub fn join_segments(segments: impl IntoIterator<Item = String>) -> String {
     }
     out
 }
-
-// --- Log whisper.cpp/ggml: hanya baris diagnostik backend yang disimpan, tidak dicetak. ---
 
 static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static LOG_ONCE: Once = Once::new();
@@ -558,7 +524,6 @@ unsafe extern "C" fn log_callback(
     if text.is_null() {
         return;
     }
-    // SAFETY: whisper.cpp mengirim string C null-terminated yang valid selama callback.
     let line = unsafe { CStr::from_ptr(text) }.to_string_lossy();
     let line = line.trim();
     let keep = [
@@ -635,7 +600,6 @@ mod tests {
 
     #[test]
     fn speech_range_keeps_middle_pause_and_pads() {
-        // Ucapan 1,00-2,00 dtk dan 5,00-6,00 dtk dalam klip 8 dtk.
         let range = speech_range(&[(100.0, 200.0), (500.0, 600.0)], 128_000).unwrap();
         assert_eq!(range, (16_000 - RANGE_PAD, 96_000 + RANGE_PAD));
         assert_eq!(speech_range(&[], 128_000), None);
@@ -690,21 +654,18 @@ mod tests {
         assert!(worker.send(job).is_err());
     }
 
-    /// Uji model nyata: `cargo test --release -- --ignored fixture` (butuh models/ dan fixtures/).
     #[test]
     #[ignore]
     fn fixture_transcription() {
         run_fixture(Engine::Whisper);
     }
 
-    /// Butuh `models/Qwen3-ASR-0.6B-hf/` (lihat README).
     #[test]
     #[ignore]
     fn fixture_transcription_qwen() {
         run_fixture(Engine::Qwen3Asr);
     }
 
-    /// Butuh `models/Qwen3-ASR-1.7B-hf/` (lihat README).
     #[test]
     #[ignore]
     fn fixture_transcription_qwen17() {
@@ -713,7 +674,6 @@ mod tests {
 
     fn fixture_samples(root: &Path, name: &str) -> Vec<f32> {
         let bytes = std::fs::read(root.join("fixtures/fleurs-id").join(name)).unwrap();
-        // Fixture terverifikasi: PCM16 mono 16 kHz dengan header 44 byte.
         bytes[44..]
             .as_chunks::<2>()
             .0
@@ -798,7 +758,6 @@ mod tests {
         )
         .unwrap();
         let fixtures = manifest["samples"].as_array().unwrap();
-        // Putaran pertama mengukur first inference; tiga putaran berikut memakai model hangat.
         let mut latencies = Vec::new();
         let mut audio_seconds = 0.0;
         let mut processing_seconds = 0.0;
@@ -871,7 +830,6 @@ mod tests {
             prompted.to_lowercase().contains("konvensional"),
             "missing vocabulary term"
         );
-        // Deteksi bahasa otomatis juga harus menghasilkan teks bersih (tanpa prefiks bahasa).
         worker
             .send(Job::Transcribe {
                 session: 100,
@@ -890,7 +848,6 @@ mod tests {
             panic!("expected text")
         };
         assert!(!text.contains("language") && !text.contains("<asr_text>"));
-        // Pembatalan saat proses berjalan harus berakhir dengan Cancelled.
         let long: Vec<f32> = ["id_id_0000.wav", "id_id_0001.wav", "id_id_0002.wav"]
             .iter()
             .flat_map(|n| fixture_samples(root, n))
@@ -915,7 +872,6 @@ mod tests {
         eprintln!("cancel latency={:?}", cancelled_at.elapsed());
         assert!(cancelled_at.elapsed() < Duration::from_secs(5));
         assert!(matches!(outcome, Outcome::Cancelled), "cancellation failed");
-        // Noise pendek (klik 30 ms + desis) tidak boleh menghasilkan teks.
         let mut noise: Vec<f32> = (0..16_000 * 2)
             .map(|i| ((i * 7919 % 1000) as f32 / 1000.0 - 0.5) * 0.002)
             .collect();

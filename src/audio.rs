@@ -1,5 +1,3 @@
-//! Capture mikrofon CPAL/WASAPI, downmix mono, dan resampling ke 16 kHz.
-
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample};
 use rubato::audioadapter_buffers::owned::InterleavedOwned;
@@ -22,7 +20,6 @@ pub struct Mic {
     pub name: String,
 }
 
-/// Daftar perangkat input dan ID default sistem.
 pub fn list_inputs() -> Result<(Vec<Mic>, Option<String>), String> {
     let host = cpal::default_host();
     let default = host
@@ -46,7 +43,6 @@ pub fn list_inputs() -> Result<(Vec<Mic>, Option<String>), String> {
 }
 
 pub struct Recording {
-    /// PCM mono f32 16 kHz.
     pub samples: Vec<f32>,
     pub captured: Duration,
     pub hit_limit: bool,
@@ -63,7 +59,6 @@ enum Signal {
     Cancel,
 }
 
-/// Sesi capture yang sedang berjalan. Stream dimiliki thread capture dan dilepas saat berhenti.
 pub struct Capture {
     signal: mpsc::Sender<Signal>,
     pub level: Arc<AtomicU32>,
@@ -91,8 +86,6 @@ impl Capture {
     }
 }
 
-/// Mulai capture. Error setup (perangkat, izin, format) dikembalikan langsung;
-/// hasil akhir dikirim lewat `on_end` dari thread capture.
 pub fn start(
     mic: Option<String>,
     on_end: impl FnOnce(CaptureEnd) + Send + 'static,
@@ -145,9 +138,6 @@ fn start_inner(
     }
 }
 
-// Timestamp capture WASAPI memakai QPC. Baca QPC langsung: timestamp callback
-// CPAL berasal dari IAudioClock yang bisa tertinggal dari paket capture.
-// Stop menyimpan batas waktu saat diminta, bukan saat thread capture bangun.
 struct CaptureTimeline {
     epoch: Instant,
     qpc_frequency: u64,
@@ -183,7 +173,6 @@ impl CaptureTimeline {
         let now = self.now_ns();
         let qpc_ns = counter as i128 * 1_000_000_000 / i128::from(self.qpc_frequency);
         let age = qpc_ns - capture.as_nanos() as i128;
-        // Tolak timestamp yang tidak mungkin, tanpa mengarang posisi audio.
         if !(0..=2_000_000_000).contains(&age) {
             return None;
         }
@@ -294,7 +283,6 @@ fn capture_thread(
     let _ = stream.pause();
     drop(stream);
     shared.level.store(0, Ordering::Relaxed);
-    // Callback terakhir dapat melaporkan error saat penghentian stream.
     let end = capture_error(&shared).map_or(end, Err);
     let hit_limit = match end {
         Ok(hit) => hit,
@@ -382,14 +370,11 @@ fn open(
         .map_err(|e| describe(&e, "Konfigurasi mikrofon tidak dapat dibaca"))?;
     let format = supported.sample_format();
     let mut config: cpal::StreamConfig = supported.into();
-    // WASAPI default memakai periode minimum. Dikte tidak membutuhkan latensi
-    // serendah playback; beri ruang untuk jitter penjadwalan sebelum ring buffer.
     config.buffer_size = cpal::BufferSize::Fixed(config.sample_rate / 10);
     let channels = config.channels as usize;
     if channels == 0 {
         return Err("Mikrofon melaporkan 0 channel.".into());
     }
-    // Buffer 2 detik; worker menguras setiap 20 ms.
     let (producer, consumer) = rtrb::RingBuffer::new(config.sample_rate as usize * 2);
     let stream = match format {
         SampleFormat::I8 => build::<i8>(&device, &config, producer, shared),
@@ -474,8 +459,6 @@ fn describe(e: &cpal::Error, context: &str) -> String {
     }
 }
 
-/// Callback audio: konversi ke f32, downmix rata-rata channel, masukkan ke ring buffer.
-/// Tidak mengalokasi, tidak blocking, tidak melakukan I/O.
 fn push_frames<T>(
     data: &[T],
     channels: usize,
@@ -498,7 +481,6 @@ fn push_frames<T>(
     if let Ok(chunk) = producer.write_chunk_uninit(count) {
         chunk.fill_from_iter(mono_frames);
     } else {
-        // Jika satu blok tidak muat, isi slot yang tersedia sampai satu frame gagal ditulis.
         for mono in mono_frames {
             if producer.push(mono).is_err() {
                 overflow.store(true, Ordering::Relaxed);
@@ -506,17 +488,13 @@ fn push_frames<T>(
             }
         }
     }
-    // Bit f32 positif terurut sama dengan nilainya, jadi fetch_max aman untuk peak.
     level.fetch_max(peak.min(1.0).to_bits(), Ordering::Relaxed);
 }
 
-/// Ambil dan reset level puncak sejak pembacaan terakhir (0..1).
 pub fn take_level(level: &AtomicU32) -> f32 {
     f32::from_bits(level.swap(0, Ordering::Relaxed))
 }
 
-/// Resample seluruh klip ke 16 kHz. Resampler baru tiap sesi; `process_all`
-/// memotong delay awal dan memompa tail sampai panjang output lengkap.
 pub fn resample(samples: Vec<f32>, rate: u32) -> Result<Vec<f32>, String> {
     if rate == RATE || samples.is_empty() {
         return Ok(samples);
@@ -718,7 +696,6 @@ mod tests {
     #[test]
     fn resampling_keeps_duration_and_tail() {
         let rate = 48_000;
-        // 1 detik sinus 440 Hz; ujung klip harus tetap ada setelah resampling.
         let input: Vec<f32> = (0..rate)
             .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * 0.5)
             .collect();
@@ -735,7 +712,6 @@ mod tests {
     }
 }
 
-/// FFT resampler bertahan lintas chunk; delay dibuang sekali dan ekor di-flush saat stop.
 struct StreamingPcm {
     fft: Fft<f32>,
     input: Vec<f32>,

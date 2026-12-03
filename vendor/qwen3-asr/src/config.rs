@@ -1,4 +1,4 @@
-#![allow(dead_code)] // config fields are part of the model schema; not all are used in inference
+#![allow(dead_code)]
 
 use serde::Deserialize;
 
@@ -106,14 +106,11 @@ pub struct RopeScaling {
 fn default_mrope_section() -> Vec<usize> { vec![24, 20, 20] }
 
 impl AsrConfig {
-    /// Returns the config and whether the file uses the Transformers-native (`*-hf`) layout.
     pub fn from_file(path: &std::path::Path) -> anyhow::Result<(Self, bool)> {
         let content = std::fs::read_to_string(path)?;
         Self::from_json(&content)
     }
 
-    /// fi-whisper: accepts both the original `thinker_config` layout and the Transformers-native
-    /// layout (`audio_config`/`text_config` at the top level, `rope_parameters`).
     pub fn from_json(content: &str) -> anyhow::Result<(Self, bool)> {
         let (config, hf) = Self::parse_json(content)?;
         config.validate()?;
@@ -150,8 +147,6 @@ impl AsrConfig {
         Ok((serde_json::from_value(config)?, true))
     }
 
-    /// fi-whisper: rejects values that would otherwise divide by zero or index out of bounds in
-    /// the encoder/decoder (config.json comes from a user-chosen folder).
     pub fn validate(&self) -> anyhow::Result<()> {
         let a = &self.thinker_config.audio_config;
         let t = &self.thinker_config.text_config;

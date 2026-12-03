@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use crate::config::TextDecoderConfig;
 use crate::linear::LinearW;
 
-// ─── Weight helpers (dense / safetensors path) ────────────────────────────────
 
 fn get_w(weights: &HashMap<String, Tensor>, name: &str) -> anyhow::Result<Tensor> {
     weights
@@ -24,7 +23,6 @@ fn load_rms_norm(weights: &HashMap<String, Tensor>, prefix: &str, eps: f64) -> R
     Ok(RmsNorm::new(get_w(weights, &format!("{}.weight", prefix))?, eps))
 }
 
-// ─── MRoPE ───────────────────────────────────────────────────────────────────
 
 pub(crate) fn compute_mrope_cos_sin(
     position_ids: &[Vec<i64>; 3],
@@ -109,9 +107,6 @@ fn build_interleaved_dim_map(sections: &[usize], total: usize) -> Vec<usize> {
     map
 }
 
-/// Apply rotary embeddings.
-/// `cos` and `sin` must already be cast to `x.dtype()` and shaped [1, 1, seq, head_dim].
-/// The cast and unsqueeze are done once upstream in `TextDecoder::forward`.
 fn apply_rotary_emb(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
     let x_rotated = rotate_half(x)?;
     (x.broadcast_mul(cos)? + x_rotated.broadcast_mul(sin)?).map_err(Into::into)
@@ -137,7 +132,6 @@ fn repeat_kv(x: Tensor, n_rep: usize) -> Result<Tensor> {
         .map_err(Into::into)
 }
 
-// ─── KV Cache ─────────────────────────────────────────────────────────────────
 
 pub(crate) struct KvCache {
     layers: Vec<Option<(Tensor, Tensor)>>,
@@ -164,7 +158,6 @@ impl KvCache {
     }
 }
 
-// ─── Text Attention (GQA + QK-norm + MRoPE) ───────────────────────────────────
 
 struct TextAttention {
     q_proj: LinearW,
@@ -217,15 +210,12 @@ impl TextAttention {
         let k = self.k_proj.forward(x)?.reshape((bsz, seq_len, nkvh, hd))?.transpose(1, 2)?.contiguous()?;
         let v = self.v_proj.forward(x)?.reshape((bsz, seq_len, nkvh, hd))?.transpose(1, 2)?.contiguous()?;
 
-        // QK normalization (applied per-head, on last dim)
         let q = self.q_norm.forward(&q)?;
         let k = self.k_norm.forward(&k)?;
 
-        // Apply RoPE
         let q = apply_rotary_emb(&q, cos, sin)?;
         let k = apply_rotary_emb(&k, cos, sin)?;
 
-        // Append to KV cache
         let (k, v) = if let Some((past_k, past_v)) = kv_cache {
             let k = Tensor::cat(&[past_k, &k], 2)?;
             let v = Tensor::cat(&[past_v, &v], 2)?;
@@ -239,12 +229,10 @@ impl TextAttention {
         let k = repeat_kv(k, n_rep)?;
         let v = repeat_kv(v, n_rep)?;
 
-        // Attention
         let scale = (hd as f64).sqrt();
         let mut attn: Tensor = (q.matmul(&k.transpose(2, 3)?.contiguous()?)? * (1.0 / scale))?;
 
         if let Some(m) = mask {
-            // Cast mask to attn's dtype (mask is F32, attn may be BF16).
             attn = attn.broadcast_add(&m.to_dtype(attn.dtype())?)?;
         }
 
@@ -257,7 +245,6 @@ impl TextAttention {
     }
 }
 
-// ─── SwiGLU MLP ───────────────────────────────────────────────────────────────
 
 struct TextMlp {
     gate_proj: LinearW,
@@ -281,7 +268,6 @@ impl TextMlp {
     }
 }
 
-// ─── Text Decoder Layer ───────────────────────────────────────────────────────
 
 struct TextDecoderLayer {
     input_layernorm: RmsNorm,
@@ -330,12 +316,10 @@ impl TextDecoderLayer {
         kv_cache: Option<&(Tensor, Tensor)>,
         mask: Option<&Tensor>,
     ) -> Result<(Tensor, (Tensor, Tensor))> {
-        // Pre-norm + attention + residual
         let h = self.input_layernorm.forward(x)?;
         let (h, new_cache) = self.self_attn.forward(&h, cos, sin, kv_cache, mask)?;
         let x = (x + &h)?;
 
-        // Pre-norm + MLP + residual
         let h = self.post_attention_layernorm.forward(&x)?;
         let h = self.mlp.forward(&h)?;
         let out = (&x + &h)?;
@@ -344,7 +328,6 @@ impl TextDecoderLayer {
     }
 }
 
-// ─── Causal mask ─────────────────────────────────────────────────────────────
 
 pub(crate) fn create_causal_mask(seq_len: usize, past_len: usize, device: &Device) -> Result<Tensor> {
     let total_len = past_len + seq_len;
@@ -359,7 +342,6 @@ pub(crate) fn create_causal_mask(seq_len: usize, past_len: usize, device: &Devic
     Tensor::from_vec(mask_data, (1, 1, seq_len, total_len), device).map_err(Into::into)
 }
 
-// ─── Text Decoder ────────────────────────────────────────────────────────────
 
 pub(crate) struct TextDecoder {
     embed_tokens: Tensor,
@@ -391,13 +373,11 @@ impl TextDecoder {
         }
 
         let norm = load_rms_norm(weights, &format!("{}.norm", prefix), config.rms_norm_eps)?;
-        // Tie lm_head weights to embed_tokens (weight tying).
         let lm_head = LinearW::new(embed_tokens.clone(), None);
 
         Ok(Self { embed_tokens, layers, norm, lm_head })
     }
 
-    /// Look up token embeddings. Returns the native dtype of the embedding table (BF16).
     pub(crate) fn embed(&self, input_ids: &Tensor) -> Result<Tensor> {
         self.embed_tokens
             .index_select(input_ids, 0)
@@ -416,7 +396,6 @@ impl TextDecoder {
         crate::inference::check_abort(aborted)?;
         let mut hidden = hidden_states.clone();
 
-        // Cast cos/sin to compute dtype and unsqueeze to [1, 1, seq, head_dim] once.
         let compute_dtype = hidden.dtype();
         let cos4d = cos.to_dtype(compute_dtype)?.unsqueeze(0)?.unsqueeze(0)?;
         let sin4d = sin.to_dtype(compute_dtype)?.unsqueeze(0)?.unsqueeze(0)?;
@@ -429,10 +408,7 @@ impl TextDecoder {
             hidden = h;
         }
 
-        // LN → lm_head (weight-tied to embed_tokens).
         crate::inference::check_abort(aborted)?;
-        // LinearW::Dense: candle_nn::Linear::forward has 3D fast path.
-        // LinearW::Quant: QMatMul::forward uses broadcast_matmul (also 3D-safe).
         self.lm_head.forward(&self.norm.forward(&hidden)?).map_err(Into::into)
     }
 }
@@ -452,15 +428,12 @@ mod tests {
             .squeeze(0).unwrap()
             .flatten_all().unwrap()
             .to_vec1().unwrap();
-        // Row 0: [0, -inf, -inf]
         assert_eq!(data[0], 0.0);
         assert_eq!(data[1], f32::NEG_INFINITY);
         assert_eq!(data[2], f32::NEG_INFINITY);
-        // Row 1: [0, 0, -inf]
         assert_eq!(data[3], 0.0);
         assert_eq!(data[4], 0.0);
         assert_eq!(data[5], f32::NEG_INFINITY);
-        // Row 2: [0, 0, 0]
         assert_eq!(data[6], 0.0);
         assert_eq!(data[7], 0.0);
         assert_eq!(data[8], 0.0);
@@ -469,7 +442,6 @@ mod tests {
     #[test]
     fn test_causal_mask_decode_step() {
         let device = Device::Cpu;
-        // seq=1, past=5 → total_len=6; j > 5+0 never triggers → all zeros
         let mask = create_causal_mask(1, 5, &device).unwrap();
         assert_eq!(mask.dims(), &[1, 1, 1, 6]);
         let data: Vec<f32> = mask.flatten_all().unwrap().to_vec1().unwrap();
@@ -496,7 +468,6 @@ mod tests {
         let seq_len = 4;
         let head_dim = 8;
         let mrope_section = [2usize, 3, 3];
-        // All positions = 0 → angle = 0 → cos = 1, sin = 0 everywhere
         let position_ids: [Vec<i64>; 3] = [
             vec![0i64; seq_len],
             vec![0i64; seq_len],
@@ -523,7 +494,6 @@ mod tests {
 
     #[test]
     fn test_compute_mrope_cos_sin_pythagorean() {
-        // cos²+sin² must equal 1 at every (t, j)
         let device = Device::Cpu;
         let head_dim = 8;
         let mrope_section = [2usize, 2, 2];
@@ -552,7 +522,6 @@ mod tests {
     #[test]
     fn test_rotate_half() {
         let device = Device::Cpu;
-        // x = [[1, 2, 3, 4]] → rotate_half → [[-3, -4, 1, 2]]
         let x = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], (1, 4), &device).unwrap();
         let rotated = rotate_half(&x).unwrap();
         let data: Vec<f32> = rotated.flatten_all().unwrap().to_vec1().unwrap();

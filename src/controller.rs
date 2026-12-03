@@ -1,5 +1,3 @@
-//! Koordinasi state di thread sendiri agar hotkey/tray tetap diproses saat jendela tersembunyi.
-
 use crate::audio::{self, Capture, CaptureEnd};
 use crate::cloud;
 use crate::config::{Engine, Language};
@@ -43,12 +41,9 @@ pub enum Source {
     Hotkey,
 }
 
-/// Snapshot yang dibaca UI.
 pub struct Status {
     pub phase: Phase,
-    /// Pesan kesalahan yang bisa ditindaklanjuti.
     pub error: String,
-    /// Info singkat (sibuk, status penyisipan, dsb).
     pub note: String,
     pub recording_since: Option<Instant>,
     pub captured: Duration,
@@ -58,7 +53,6 @@ pub struct Status {
     pub result_note: String,
     pub backend: String,
     pub diagnostics: Vec<String>,
-    /// Mesin, model ASR (file Whisper atau folder Qwen), dan model VAD yang aktif.
     pub loaded: Option<(Engine, PathBuf, PathBuf)>,
     pub load_time: Option<Duration>,
     pub timing: Option<(Timing, Duration)>,
@@ -92,7 +86,6 @@ pub enum Cmd {
         end: CaptureEnd,
     },
     Worker {
-        /// Generasi worker pengirim; event dari worker lama diabaikan.
         worker: u64,
         event: transcribe::Event,
     },
@@ -171,12 +164,10 @@ struct Controller {
     vocabulary: String,
     mic: Option<String>,
     language: Language,
-    /// ID sesi aktif; hasil dengan ID lain diabaikan.
     session: u64,
     capture: Option<Capture>,
     target: Option<Target>,
     stopped_at: Option<Instant>,
-    /// Capture sudah dihentikan tetapi audio belum dikirim ke worker.
     awaiting_capture: bool,
     injecting: Option<thread::JoinHandle<()>>,
     shutting_down: Arc<AtomicBool>,
@@ -434,7 +425,6 @@ impl Controller {
 
     fn start(&mut self, source: Source) {
         self.st().phase = Phase::Starting;
-        // Target diambil saat shortcut ditekan; tombol GUI tidak pernah mengetik ke luar.
         self.target = match source {
             Source::Hotkey => windows::foreground_target(),
             Source::Gui => None,
@@ -532,7 +522,7 @@ impl Controller {
                 if let Some(c) = self.capture.take() {
                     c.cancel();
                 }
-                self.session += 1; // hasil capture lama menjadi basi
+                self.session += 1;
                 self.target = None;
                 let mut st = self.st();
                 st.phase = Phase::Ready;
@@ -542,7 +532,6 @@ impl Controller {
                 st.note = "Rekaman dibatalkan; audio dibuang.".into();
             }
             Phase::Transcribing => {
-                // Abort callback menghentikan inferensi; tunggu worker melapor sebelum Siap.
                 self.worker.cancel(self.session);
                 let deadline = Instant::now() + Duration::from_secs(5);
                 self.worker_deadline =
@@ -554,7 +543,6 @@ impl Controller {
                 self.target = None;
                 self.st().note = "Membatalkan proses…".into();
                 if self.awaiting_capture {
-                    // Capture belum sampai ke worker; tidak ada inferensi yang perlu ditunggu.
                     self.session += 1;
                     self.finish_cancel();
                 }
@@ -584,7 +572,6 @@ impl Controller {
                 let status = self.status.clone();
                 let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
                 if st.phase == Phase::Recording {
-                    // Batas 120 detik tercapai di thread capture.
                     st.phase = Phase::Transcribing;
                     st.recording_since = None;
                     st.level = None;
@@ -638,14 +625,13 @@ impl Controller {
         }
     }
 
-    /// Worker mati: ganti dengan worker baru tanpa model dan keluar dari status sibuk.
     fn worker_lost(&mut self, reason: &str) {
         self.worker_deadline = None;
         self.worker_stalled = false;
         let reason: String = reason.chars().take(120).collect();
         self.worker_gen += 1;
         self.worker = spawn_worker(&self.tx, self.worker_gen);
-        self.session += 1; // hasil sesi yang sedang berjalan tidak akan datang
+        self.session += 1;
         if let Some(c) = self.capture.take() {
             c.cancel();
         }
@@ -733,7 +719,6 @@ impl Controller {
                 st.timing = Some((timing, total));
                 match outcome {
                     Outcome::Text(text) => {
-                        // Simpan dulu ke RAM sebelum mencoba injection.
                         st.result = text.clone();
                         st.result_revision = st.result_revision.wrapping_add(1);
                         st.note.clear();
@@ -952,7 +937,6 @@ mod tests {
         assert!(!c.st().error.is_empty());
     }
 
-    /// Bunuh worker aktif dan kembalikan event Crashed-nya tanpa diproses.
     fn kill_worker(c: &Controller, rx: &Receiver<Cmd>) -> Cmd {
         c.worker.send(Job::Panic).unwrap();
         let cmd = recv(rx);
@@ -988,7 +972,6 @@ mod tests {
         assert_eq!(c.worker_gen, 1);
         assert!(c.session > 3 && c.stopped_at.is_none());
 
-        // Worker pengganti aktif: Load dijawab, bukan menggantung di Loading.
         c.handle(load_cmd());
         assert_eq!(c.st().phase, Phase::Loading);
         c.handle(recv(&rx));
@@ -1003,16 +986,13 @@ mod tests {
         let mut c = Controller::new(tx);
         let stale = kill_worker(&c, &rx);
 
-        // Load sebelum event Crashed diproses: pengiriman gagal, status tidak tersangkut.
         c.handle(load_cmd());
         assert_eq!(c.st().phase, Phase::Error);
         assert!(!c.st().phase.busy());
         assert_eq!(c.worker_gen, 1);
-        // Event Crashed dari worker lama tidak memicu penggantian kedua.
         c.handle(stale);
         assert_eq!(c.worker_gen, 1);
 
-        // Hasil rekaman dikirim ke worker yang ternyata sudah mati.
         let _ = kill_worker(&c, &rx);
         c.st().phase = Phase::Transcribing;
         c.awaiting_capture = true;

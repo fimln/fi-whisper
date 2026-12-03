@@ -1,9 +1,6 @@
 use candle_core::{Result, Tensor};
 use candle_nn::{Linear, Module};
 
-/// Thin wrapper around `candle_nn::Linear` that exposes a `forward` method
-/// matching the same signature used across encoder and decoder, making the
-/// calling code uniform regardless of bias presence.
 pub(crate) struct LinearW(Linear);
 
 impl LinearW {

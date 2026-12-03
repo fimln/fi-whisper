@@ -11,8 +11,6 @@ fn fatal_audio_error(kind: cpal::ErrorKind) -> bool {
         cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied
     )
 }
-// High-pass Butterworth 20 Hz dari RBJ Audio EQ Cookbook.
-// f64 menjaga presisi dekat DC pada sample rate tinggi.
 struct BrownHighPass {
     b0: f64,
     a1: f64,
@@ -102,7 +100,6 @@ fn generator(state: Arc<AtomicU8>, channels: usize, sample_rate: u32) -> impl Fn
             )
         })
         .collect();
-    // Kutub 5 Hz membatasi drift DC pada brown noise.
     let brown_pole = (-2.0 * std::f32::consts::PI * 5.0 / sample_rate as f32).exp();
     let brown_input = (1.0 - brown_pole * brown_pole).sqrt();
     let step = 1.0 / (sample_rate as f32 * 0.02);
@@ -181,7 +178,6 @@ mod tests {
                 (0.012..0.030).contains(&(energy / 48_000.0).sqrt()),
                 "{noise:?} RMS"
             );
-            // Energi selisih antarsampel mengukur porsi frekuensi tinggi.
             assert!(
                 roughness.contains(&(differences / energy)),
                 "{noise:?} spectrum"
@@ -191,15 +187,12 @@ mod tests {
 
     #[test]
     fn generator_fades_in_switches_at_zero_and_fades_to_silence() {
-        // Pada 12.800 Hz, fade 20 ms tepat 256 frame.
         let mode = Arc::new(AtomicU8::new(0));
         let mut sample = generator(mode.clone(), 1, 12_800);
         for _ in 0..256 {
             assert_eq!(sample(0), 0.0);
         }
         mode.store(Noise::White as u8, Ordering::Relaxed);
-        // Filter pink dan PRNG sama pada kedua laju sampel. Fade satu frame
-        // pada referensi memberi nilai sebelum penguatan untuk setiap sampel.
         let reference_mode = Arc::new(AtomicU8::new(Noise::White as u8));
         let mut reference = generator(reference_mode.clone(), 1, 50);
         assert_eq!(sample(0), reference(0));

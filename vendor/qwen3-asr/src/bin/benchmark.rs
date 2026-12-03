@@ -1,22 +1,8 @@
-/// Benchmark binary for qwen3-asr.
-///
-/// Usage:
-///   benchmark [--model-dir dir] [--runs N] [--audio-dir dir]
-///
-/// If --model-dir is not given, tries "models/" as the safetensors dir.
-/// --runs N: number of transcription iterations per audio file (default 1).
-///
-/// Reports:
-///   - Load time
-///   - Per-file transcription time (mean / min / max over N runs)
-///   - Wall-clock throughput (audio-seconds transcribed per second)
-
 use anyhow::Result;
 use qwen3_asr::{AsrInference, TranscribeOptions};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-// ─── CLI ──────────────────────────────────────────────────────────────────────
 
 struct Cli {
     model_dir: Option<PathBuf>,
@@ -75,7 +61,6 @@ fn parse_args() -> Cli {
         }
     }
 
-    // Auto-label from source if not supplied.
     if label.is_empty() {
         #[cfg(feature = "hub")]
         if let Some(ref id) = model_id {
@@ -102,7 +87,6 @@ fn parse_args() -> Cli {
     }
 }
 
-// ─── Stats ────────────────────────────────────────────────────────────────────
 
 fn stats(durations: &[Duration]) -> (Duration, Duration, Duration) {
     let min = *durations.iter().min().unwrap();
@@ -115,11 +99,7 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
-// ─── Memory metrics (macOS) ───────────────────────────────────────────────────
 
-/// Peak RSS in MiB from getrusage(RUSAGE_SELF).
-/// This is the high-water mark since process start — it never decreases.
-/// On macOS ru_maxrss is bytes; on Linux it is kibibytes.
 fn peak_rss_mib() -> f64 {
     #[cfg(target_os = "macos")]
     {
@@ -152,36 +132,9 @@ fn peak_rss_mib() -> f64 {
     }
 }
 
-/// Physical memory footprint in MiB from task_info TASK_VM_INFO (macOS only).
-///
-/// Unlike getrusage, `phys_footprint` reflects the *current* physical pages
-/// owned by the process (including Metal/GPU buffers in unified memory) and
-/// can decrease after large allocations are freed.  This is the most accurate
-/// indicator of how much RAM the model actually occupies after loading.
 fn phys_footprint_mib() -> f64 {
     #[cfg(target_os = "macos")]
     {
-        // task_vm_info (flavor 22) struct layout at 64-bit offsets:
-        //   byte   0: virtual_size        u64
-        //   byte   8: region_count        i32
-        //   byte  12: page_size           i32
-        //   byte  16: resident_size       u64
-        //   byte  24: resident_size_peak  u64
-        //   byte  32: device              u64
-        //   byte  40: device_peak         u64
-        //   byte  48: internal            u64
-        //   byte  56: internal_peak       u64
-        //   byte  64: external            u64
-        //   byte  72: external_peak       u64
-        //   byte  80: reusable            u64
-        //   byte  88: reusable_peak       u64
-        //   byte  96: purgeable_volatile_pmap       u64
-        //   byte 104: purgeable_volatile_resident   u64
-        //   byte 112: purgeable_volatile_virtual    u64
-        //   byte 120: compressed          u64
-        //   byte 128: compressed_peak     u64  ← u64 index 16
-        //   byte 136: compressed_lifetime u64  ← u64 index 17
-        //   byte 144: phys_footprint      u64  ← u64 index 18
         extern "C" {
             fn task_info(
                 target_task: u32,
@@ -192,12 +145,10 @@ fn phys_footprint_mib() -> f64 {
             fn mach_task_self() -> u32;
         }
         const TASK_VM_INFO: u32 = 22;
-        // count is in natural_t (i32-sized) units; [u64; 40] = 320 bytes = 80 i32 units
         let mut buf = [0u64; 40];
         let mut count: u32 = (buf.len() * 2) as u32;
         let ret = unsafe { task_info(mach_task_self(), TASK_VM_INFO, buf.as_mut_ptr(), &mut count) };
         if ret != 0 { return 0.0; }
-        // phys_footprint is at byte offset 144 = u64 index 18
         let footprint_bytes = buf[18];
         footprint_bytes as f64 / 1024.0 / 1024.0
     }
@@ -207,7 +158,6 @@ fn phys_footprint_mib() -> f64 {
     }
 }
 
-// ─── Audio duration ───────────────────────────────────────────────────────────
 
 fn wav_duration_secs(path: &Path) -> f64 {
     let reader = match hound::WavReader::open(path) {
@@ -219,7 +169,6 @@ fn wav_duration_secs(path: &Path) -> f64 {
     num_samples as f64 / spec.sample_rate as f64
 }
 
-// ─── Main ─────────────────────────────────────────────────────────────────────
 
 fn main() -> Result<()> {
     let cli = parse_args();
@@ -234,7 +183,6 @@ fn main() -> Result<()> {
     println!("  Runs   : {}", cli.runs);
     println!();
 
-    // ── Load model ────────────────────────────────────────────────────────────
     let t_load = Instant::now();
     #[cfg(feature = "hub")]
     let engine = if let Some(ref id) = cli.model_id {
@@ -257,7 +205,6 @@ fn main() -> Result<()> {
     println!("  Phys footpt : {:.0} MiB  (task_info current physical memory including Metal GPU)", footprint_after_load);
     println!();
 
-    // ── Audio files to benchmark ──────────────────────────────────────────────
     let audio_files: Vec<PathBuf> = {
         let mut v: Vec<_> = std::fs::read_dir(&cli.audio_dir)?
             .filter_map(|e| e.ok())
@@ -273,7 +220,6 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // ── Transcription benchmark ───────────────────────────────────────────────
     let mut total_audio_secs: f64 = 0.0;
     let mut total_infer_secs: f64 = 0.0;
 
@@ -302,7 +248,6 @@ fn main() -> Result<()> {
             0.0
         };
 
-        // Truncate text display (char-safe to handle multibyte UTF-8).
         let text_display: String = {
             let chars: Vec<char> = last_text.chars().collect();
             if chars.len() > 40 {
