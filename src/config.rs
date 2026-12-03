@@ -166,6 +166,7 @@ pub struct Config {
     pub close_to_tray: bool,
     pub auto_startup: bool,
     pub focus_enabled: bool,
+    pub keep_screen_on: bool,
 }
 
 impl Default for Config {
@@ -186,6 +187,7 @@ impl Default for Config {
             close_to_tray: true,
             auto_startup: false,
             focus_enabled: false,
+            keep_screen_on: false,
         }
     }
 }
@@ -360,6 +362,7 @@ mod tests {
         let config: Config = serde_json::from_str(r#"{"language":"en"}"#).unwrap();
         assert_eq!(config.language, Language::English);
         assert!(!config.focus_enabled);
+        assert!(!config.keep_screen_on);
         assert_eq!(config.engine, Engine::Whisper);
         let config: Config = serde_json::from_str(r#"{"engine":"qwen3-asr"}"#).unwrap();
         assert_eq!(config.engine, Engine::Qwen3Asr);

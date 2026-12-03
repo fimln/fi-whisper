@@ -13,6 +13,9 @@ use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Power::{
+    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, GetCurrentProcessId, SetEvent, WaitForSingleObject,
 };
@@ -28,6 +31,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const CF_UNICODETEXT: u32 = 13;
 const BATCH_CHARS: usize = 32;
+
+pub fn set_keep_screen_on(enabled: bool) -> bool {
+    let flags = if enabled {
+        ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    };
+    unsafe { SetThreadExecutionState(flags) != 0 }
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -650,6 +662,18 @@ impl Tray {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn keep_screen_on_sets_and_clears_windows_idle_requests() {
+        assert!(super::set_keep_screen_on(true));
+        let flags = super::ES_CONTINUOUS | super::ES_DISPLAY_REQUIRED | super::ES_SYSTEM_REQUIRED;
+        assert_eq!(unsafe { super::SetThreadExecutionState(flags) }, flags);
+        assert!(super::set_keep_screen_on(false));
+        assert_eq!(
+            unsafe { super::SetThreadExecutionState(super::ES_CONTINUOUS) },
+            super::ES_CONTINUOUS
+        );
+    }
+
     use super::*;
 
     #[test]

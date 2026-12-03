@@ -29,6 +29,7 @@ struct App {
     core: Handle,
     focus: Option<focus::Focus>,
     focus_error: String,
+    screen_power_error: bool,
     cloud_usage: Option<(std::time::Instant, String, Result<u64, String>)>,
     settings_open: bool,
     view_changed: Option<std::time::Instant>,
@@ -136,6 +137,7 @@ impl App {
             core,
             focus: None,
             focus_error: String::new(),
+            screen_power_error: false,
             cloud_usage: None,
             settings_open: false,
             view_changed: None,
@@ -205,6 +207,10 @@ impl App {
         }
         app.push_settings();
         app.configure_focus(&cc.egui_ctx);
+        if app.config.keep_screen_on && !windows::set_keep_screen_on(true) {
+            app.config.keep_screen_on = false;
+            app.screen_power_error = true;
+        }
         if app.engine.is_cloud() {
             app.activate_cloud();
         } else if let (Some(asr), Some(vad)) = (app.selected_asr(), app.vad.clone()) {
@@ -1038,6 +1044,30 @@ impl App {
             self.configure_focus(ui.ctx());
             self.save_config();
         }
+        let mut keep_screen_on = self.config.keep_screen_on;
+        if settings_checkbox(
+            ui,
+            &self.icons.check,
+            &mut keep_screen_on,
+            t("Cegah layar mati", "Keep screen on"),
+        )
+        .changed()
+        {
+            self.screen_power_error = !windows::set_keep_screen_on(keep_screen_on);
+            if !self.screen_power_error {
+                self.config.keep_screen_on = keep_screen_on;
+                self.save_config();
+            }
+        }
+        if self.screen_power_error {
+            ui.colored_label(
+                WARN,
+                t(
+                    "Windows gagal menerapkan pengaturan daya.",
+                    "Windows could not apply the power setting.",
+                ),
+            );
+        }
         if let Some(focus) = &self.focus {
             let status = focus.status();
             let playing = status.playback == focus::Playback::Playing;
@@ -1753,6 +1783,14 @@ fn settings_checkbox(
         ui.spacing_mut().interact_size.y = 22.0;
         ui.spacing_mut().icon_width = 16.0;
         ui.spacing_mut().icon_spacing = 8.0;
+        let widgets = &mut ui.visuals_mut().widgets;
+        for state in [
+            &mut widgets.inactive,
+            &mut widgets.hovered,
+            &mut widgets.active,
+        ] {
+            state.fg_stroke.width = 0.0;
+        }
 
         let response = ui.checkbox(checked, label);
         let hover = animate_bool_ease(

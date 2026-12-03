@@ -31,6 +31,7 @@ Aplikasi dikte Windows (Rust + egui 0.37) dengan mesin lokal Whisper/Qwen3-ASR (
 - Streaming Google memakai jadwal durasi audio tetap. Buffer penuh, gagal koneksi, atau batal menghentikan sesi tanpa menyisipkan hasil parsial/gagal. Hasil final melewati pemeriksaan sesi dan jendela tujuan yang sama dengan mesin lokal.
 
 ## UI & fi-focus
+- Centang `Cegah layar mati` di bawah `Aktifkan fi-focus` menyimpan `keep_screen_on` (default mati) dan bekerja terpisah dari fi-focus. `SetThreadExecutionState` menjaga layar dan sistem tetap menyala saat idle, termasuk di tray. Permintaan berakhir saat centang dilepas atau aplikasi keluar. Sleep manual tetap tersedia.
 - `Aktifkan fi-focus` menyimpan `focus_enabled` (default mati). Jika aktif, startup menyiapkan sesi media berhenti; memilih noise langsung memutar; Putar lanjutkan pilihan terakhir; Berikutnya/Sebelumnya siklik. Worker memakai WASAPI shared output sendiri; dikte tetap memakai mikrofon terpilih.
 - Palet amber di `theme.rs`; teks di atas amber selalu `ON_ACCENT` (gelap). Tanpa dot status, hint mesin, atau tagline. Teks singkat ID/EN.
 - Header Chirp 3 idle: badge `Chirp 3` + status `Siap` biasa. Kartu Model langsung menampilkan pengaturan project + `Setup ADC`, tanpa logo Google Cloud atau teks cek ADC.
