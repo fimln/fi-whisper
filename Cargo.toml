@@ -33,7 +33,21 @@ tonic = { version = "=0.14.6", features = ["transport", "tls-native-roots", "tls
 googleapis-tonic-google-cloud-speech-v2 = "=0.37.0"
 reqwest = { version = "=0.12.24", default-features = false, features = ["json", "rustls-tls-native-roots"] }
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 opt-level = "s"
 lto = "thin"
 strip = true
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+clone_on_ref_ptr = "warn"
+needless_collect = "warn"
+large_enum_variant = "warn"

@@ -4,8 +4,7 @@ use windows::{
     Foundation::TypedEventHandler,
     Media::{
         MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls,
-        SystemMediaTransportControlsButton as Button,
-        SystemMediaTransportControlsButtonPressedEventArgs,
+        SystemMediaTransportControlsButton as Button, SystemMediaTransportControlsButtonPressedEventArgs,
     },
     Win32::{Foundation::HWND, System::WinRT::ISystemMediaTransportControlsInterop},
     core::{HSTRING, Result, factory},
@@ -18,10 +17,8 @@ pub(super) struct Media {
 
 impl Media {
     pub(super) fn new(hwnd: isize, tx: Sender<Command>) -> Result<Self> {
-        let interop: ISystemMediaTransportControlsInterop =
-            factory::<SystemMediaTransportControls, _>()?;
-        let controls: SystemMediaTransportControls =
-            unsafe { interop.GetForWindow(HWND(hwnd as _))? };
+        let interop: ISystemMediaTransportControlsInterop = factory::<SystemMediaTransportControls, _>()?;
+        let controls: SystemMediaTransportControls = unsafe { interop.GetForWindow(HWND(hwnd as _))? };
         controls.SetIsPlayEnabled(true)?;
         controls.SetIsPauseEnabled(true)?;
         controls.SetIsStopEnabled(true)?;
@@ -29,9 +26,7 @@ impl Media {
         controls.SetIsPreviousEnabled(true)?;
         let updater = controls.DisplayUpdater()?;
         updater.SetType(MediaPlaybackType::Music)?;
-        updater
-            .MusicProperties()?
-            .SetArtist(&HSTRING::from("fi-focus"))?;
+        updater.MusicProperties()?.SetArtist(&HSTRING::from("fi-focus"))?;
         let token = controls.ButtonPressed(&TypedEventHandler::<
             SystemMediaTransportControls,
             SystemMediaTransportControlsButtonPressedEventArgs,
@@ -57,9 +52,7 @@ impl Media {
 
     pub(super) fn update(&self, noise: Noise, playback: Playback) -> Result<()> {
         let updater = self.controls.DisplayUpdater()?;
-        updater
-            .MusicProperties()?
-            .SetTitle(&HSTRING::from(noise.label()))?;
+        updater.MusicProperties()?.SetTitle(&HSTRING::from(noise.label()))?;
         updater.Update()?;
         self.controls.SetPlaybackStatus(match playback {
             Playback::Playing => MediaPlaybackStatus::Playing,

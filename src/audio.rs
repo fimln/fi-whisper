@@ -86,10 +86,7 @@ impl Capture {
     }
 }
 
-pub fn start(
-    mic: Option<String>,
-    on_end: impl FnOnce(CaptureEnd) + Send + 'static,
-) -> Result<Capture, String> {
+pub fn start(mic: Option<String>, on_end: impl FnOnce(CaptureEnd) + Send + 'static) -> Result<Capture, String> {
     start_inner(mic, None, on_end)
 }
 
@@ -109,22 +106,12 @@ fn start_inner(
     let (signal, signal_rx) = mpsc::channel();
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     let level = Arc::new(AtomicU32::new(0));
-    let thread_level = level.clone();
+    let thread_level = Arc::clone(&level);
     let timeline = Arc::new(CaptureTimeline::new());
-    let thread_timeline = timeline.clone();
+    let thread_timeline = Arc::clone(&timeline);
     let thread = thread::Builder::new()
         .name("fi-whisper-capture".into())
-        .spawn(move || {
-            capture_thread(
-                mic,
-                signal_rx,
-                ready_tx,
-                thread_level,
-                thread_timeline,
-                sink,
-                on_end,
-            )
-        })
+        .spawn(move || capture_thread(mic, signal_rx, ready_tx, thread_level, thread_timeline, sink, on_end))
         .map_err(|e| format!("Thread audio gagal dibuat: {e}"))?;
     match ready_rx.recv_timeout(Duration::from_secs(10)) {
         Ok(Ok(())) => Ok(Capture {
@@ -188,9 +175,7 @@ impl CaptureTimeline {
         if start_ns.saturating_add(duration) < stop {
             return frames;
         }
-        ((u128::from(stop.saturating_sub(start_ns)) * u128::from(rate)).div_ceil(1_000_000_000)
-            as usize)
-            .min(frames)
+        ((u128::from(stop.saturating_sub(start_ns)) * u128::from(rate)).div_ceil(1_000_000_000) as usize).min(frames)
     }
 }
 
@@ -216,9 +201,9 @@ fn capture_thread(
         invalid_timestamp: AtomicBool::new(false),
         level,
         error: Mutex::new(None),
-        timeline: timeline.clone(),
+        timeline: Arc::clone(&timeline),
     });
-    let (stream, mut consumer, rate) = match open(mic, shared.clone()) {
+    let (stream, mut consumer, rate) = match open(mic, Arc::clone(&shared)) {
         Ok(v) => {
             if ready.send(Ok(())).is_err() {
                 return;
@@ -242,10 +227,7 @@ fn capture_thread(
     let started = Instant::now();
     let end = loop {
         let signal = signal.recv_timeout(DRAIN_EVERY);
-        if matches!(
-            signal,
-            Ok(Signal::Cancel) | Err(RecvTimeoutError::Disconnected)
-        ) {
+        if matches!(signal, Ok(Signal::Cancel) | Err(RecvTimeoutError::Disconnected)) {
             drop(stream);
             shared.level.store(0, Ordering::Relaxed);
             on_end(CaptureEnd::Cancelled);
@@ -268,15 +250,11 @@ fn capture_thread(
             break Ok(false);
         }
         let stop = timeline.stop_ns.load(Ordering::SeqCst);
-        if stop != u64::MAX
-            && timeline.now_ns().saturating_sub(stop) >= STOP_GRACE.as_nanos() as u64
-        {
+        if stop != u64::MAX && timeline.now_ns().saturating_sub(stop) >= STOP_GRACE.as_nanos() as u64 {
             break Err("Mikrofon tidak mengirim ekor rekaman tepat waktu; audio dibuang.".into());
         }
         let last = timeline.last_callback_ns.load(Ordering::Relaxed);
-        if started.elapsed() >= Duration::from_secs(5)
-            && timeline.now_ns().saturating_sub(last) >= 2_000_000_000
-        {
+        if started.elapsed() >= Duration::from_secs(5) && timeline.now_ns().saturating_sub(last) >= 2_000_000_000 {
             break Err("Mikrofon berhenti mengirim audio; rekaman dibatalkan.".into());
         }
     };
@@ -317,10 +295,7 @@ fn capture_error(shared: &Shared) -> Option<String> {
         return Some("Timestamp mikrofon tidak valid; rekaman dibatalkan.".into());
     }
     if shared.overflow.load(Ordering::Relaxed) {
-        return Some(
-            "Buffer audio penuh; rekaman dihentikan agar tidak ada audio yang hilang diam-diam."
-                .into(),
-        );
+        return Some("Buffer audio penuh; rekaman dihentikan agar tidak ada audio yang hilang diam-diam.".into());
     }
     shared.error.lock().ok().and_then(|mut e| e.take())
 }
@@ -350,10 +325,7 @@ impl CaptureBuffer {
     }
 }
 
-fn open(
-    mic: Option<String>,
-    shared: Arc<Shared>,
-) -> Result<(cpal::Stream, rtrb::Consumer<f32>, u32), String> {
+fn open(mic: Option<String>, shared: Arc<Shared>) -> Result<(cpal::Stream, rtrb::Consumer<f32>, u32), String> {
     let host = cpal::default_host();
     let device = match &mic {
         Some(id) => id
@@ -405,26 +377,21 @@ where
     f32: FromSample<T>,
 {
     let channels = config.channels as usize;
-    let errors = shared.clone();
+    let errors = Arc::clone(&shared);
     let rate = config.sample_rate;
     device
         .build_input_stream(
             *config,
             move |data: &[T], info: &cpal::InputCallbackInfo| {
                 let now = shared.timeline.now_ns();
-                shared
-                    .timeline
-                    .last_callback_ns
-                    .store(now, Ordering::Relaxed);
+                shared.timeline.last_callback_ns.store(now, Ordering::Relaxed);
                 let Some(start) = shared.timeline.capture_start_ns(info.timestamp().capture) else {
                     shared.invalid_timestamp.store(true, Ordering::Relaxed);
                     return;
                 };
                 let frames = data.len() / channels;
                 let stop = shared.timeline.stop_ns.load(Ordering::SeqCst);
-                let keep = shared
-                    .timeline
-                    .frames_before_stop(start, frames, rate, stop);
+                let keep = shared.timeline.frames_before_stop(start, frames, rate, stop);
                 push_frames(
                     &data[..keep * channels],
                     channels,
@@ -502,8 +469,8 @@ pub fn resample(samples: Vec<f32>, rate: u32) -> Result<Vec<f32>, String> {
     let len = samples.len();
     let mut resampler = Fft::<f32>::new(rate as usize, RATE as usize, 1024, 1, FixedSync::Input)
         .map_err(|e| format!("Resampler gagal dibuat: {e}"))?;
-    let input = InterleavedOwned::new_from(samples, 1, len)
-        .map_err(|e| format!("Buffer resampling tidak valid: {e}"))?;
+    let input =
+        InterleavedOwned::new_from(samples, 1, len).map_err(|e| format!("Buffer resampling tidak valid: {e}"))?;
     resampler
         .process_all(&input, len, None)
         .map(InterleavedOwned::take_data)
@@ -546,8 +513,7 @@ mod tests {
             let elapsed = started.elapsed();
             capture.stop();
             let stopped = Instant::now();
-            let CaptureEnd::Done(recording) = rx.recv_timeout(Duration::from_secs(2)).unwrap()
-            else {
+            let CaptureEnd::Done(recording) = rx.recv_timeout(Duration::from_secs(2)).unwrap() else {
                 panic!("stream capture failed")
             };
             assert!(stopped.elapsed() < Duration::from_secs(1));
@@ -580,7 +546,7 @@ mod tests {
     fn dropping_capture_cancels_and_joins() {
         let (signal, rx) = mpsc::channel();
         let done = Arc::new(AtomicBool::new(false));
-        let thread_done = done.clone();
+        let thread_done = Arc::clone(&done);
         let capture = Capture {
             signal,
             level: Arc::new(AtomicU32::new(0)),
@@ -600,19 +566,10 @@ mod tests {
         let stop = 1_000_000_000;
         for rate in [16_000, 44_100, 48_000] {
             let frames = rate as usize / 10;
-            assert_eq!(
-                timeline.frames_before_stop(800_000_000, frames, rate, stop),
-                frames
-            );
-            assert_eq!(
-                timeline.frames_before_stop(950_000_000, frames, rate, stop),
-                frames / 2
-            );
+            assert_eq!(timeline.frames_before_stop(800_000_000, frames, rate, stop), frames);
+            assert_eq!(timeline.frames_before_stop(950_000_000, frames, rate, stop), frames / 2);
             assert_eq!(timeline.frames_before_stop(stop, frames, rate, stop), 0);
-            assert_eq!(
-                timeline.frames_before_stop(stop + 10, frames, rate, stop),
-                0
-            );
+            assert_eq!(timeline.frames_before_stop(stop + 10, frames, rate, stop), 0);
         }
         timeline.stop();
         let first = timeline.stop_ns.load(Ordering::SeqCst);
@@ -704,10 +661,7 @@ mod tests {
         let tail = &out[out.len() - 160..];
         assert!(tail.iter().any(|s| s.abs() > 0.2), "tail hilang");
         let head = &out[..160];
-        assert!(
-            head.iter().any(|s| s.abs() > 0.2),
-            "delay awal tidak dipotong"
-        );
+        assert!(head.iter().any(|s| s.abs() > 0.2), "delay awal tidak dipotong");
         assert_eq!(resample(vec![0.5; 10], RATE).unwrap().len(), 10);
     }
 }
@@ -751,8 +705,7 @@ impl StreamingPcm {
                 self.input.resize(n, 0.0);
             }
             let data: Vec<_> = self.input.drain(..n).collect();
-            let input =
-                InterleavedOwned::new_from(data, 1, n).map_err(|_| "Buffer PCM tidak valid.")?;
+            let input = InterleavedOwned::new_from(data, 1, n).map_err(|_| "Buffer PCM tidak valid.")?;
             let mut out = self
                 .fft
                 .process(&input, None)
@@ -777,17 +730,13 @@ impl StreamingPcm {
                 .output
                 .drain(..n)
                 .flat_map(|x| {
-                    let x = if x.is_finite() {
-                        x.clamp(-1.0, 1.0)
-                    } else {
-                        0.0
-                    };
+                    let x = if x.is_finite() { x.clamp(-1.0, 1.0) } else { 0.0 };
                     ((x * 32768.0).round().clamp(-32768.0, 32767.0) as i16).to_le_bytes()
                 })
                 .collect();
-            self.sink.try_send(pcm).map_err(|_| {
-                "Buffer cloud penuh atau koneksi terputus; rekaman dihentikan.".to_owned()
-            })?;
+            self.sink
+                .try_send(pcm)
+                .map_err(|_| "Buffer cloud penuh atau koneksi terputus; rekaman dihentikan.".to_owned())?;
         }
         Ok(())
     }
@@ -833,12 +782,7 @@ mod streaming_tests {
                 assert_eq!(pcm.len(), len * 16000 / rate as usize);
                 if len > rate as usize {
                     let expected = resample(samples, rate).unwrap();
-                    let mse = pcm
-                        .iter()
-                        .zip(&expected)
-                        .map(|(a, b)| (a - b).powi(2))
-                        .sum::<f32>()
-                        / pcm.len() as f32;
+                    let mse = pcm.iter().zip(&expected).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / pcm.len() as f32;
                     assert!(mse < 0.00001, "rate={rate} mse={mse}");
                     assert!(pcm[pcm.len() - 160..].iter().any(|s| s.abs() > 0.2));
                 }

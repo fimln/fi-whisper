@@ -3,7 +3,7 @@ mod noise;
 
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU8, Ordering},
         mpsc::{self, RecvTimeoutError, Sender},
     },
@@ -96,32 +96,30 @@ impl Focus {
     pub fn new(hwnd: isize, repaint: impl Fn() + Send + 'static) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::channel();
         let state = Arc::new(Mutex::new(Status::default()));
-        let shared = state.clone();
+        let shared = Arc::clone(&state);
         let sender = tx.clone();
-        let worker = thread::Builder::new()
-            .name("fi-focus".into())
-            .spawn(move || {
-                let apartment = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
-                let initialized = apartment.is_ok();
-                let controls = apartment.and_then(|()| media::Media::new(hwnd, sender.clone()));
-                playback_loop(
-                    controls,
-                    rx,
-                    |mode, id| {
-                        let sender = sender.clone();
-                        noise::open(mode, move || {
-                            let _ = sender.send(Command::OutputFailed(id));
-                        })
-                    },
-                    |status| {
-                        *shared.lock().unwrap() = status.clone();
-                        repaint();
-                    },
-                );
-                if initialized {
-                    unsafe { RoUninitialize() };
-                }
-            })?;
+        let worker = thread::Builder::new().name("fi-focus".into()).spawn(move || {
+            let apartment = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+            let initialized = apartment.is_ok();
+            let controls = apartment.and_then(|()| media::Media::new(hwnd, sender.clone()));
+            playback_loop(
+                controls,
+                rx,
+                |mode, id| {
+                    let sender = sender.clone();
+                    noise::open(mode, move || {
+                        let _ = sender.send(Command::OutputFailed(id));
+                    })
+                },
+                |status| {
+                    *shared.lock().unwrap_or_else(PoisonError::into_inner) = status.clone();
+                    repaint();
+                },
+            );
+            if initialized {
+                unsafe { RoUninitialize() };
+            }
+        })?;
         Ok(Self {
             tx,
             state,
@@ -130,7 +128,7 @@ impl Focus {
     }
 
     pub fn status(&self) -> Status {
-        self.state.lock().unwrap().clone()
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     pub fn send(&self, cmd: Command) {
@@ -190,7 +188,7 @@ fn playback_loop<S>(
                 status.playback = Playback::Playing;
                 if stream.is_none() {
                     generation += 1;
-                    match open(mode.clone(), generation) {
+                    match open(Arc::clone(&mode), generation) {
                         Ok(output) => stream = Some(output),
                         Err(error) => {
                             status.audio_error = Some(error);
@@ -209,10 +207,7 @@ fn playback_loop<S>(
             Ordering::Relaxed,
         );
         if let Some(media) = &media {
-            status.media_error = media
-                .update(status.noise, status.playback)
-                .err()
-                .map(|e| e.to_string());
+            status.media_error = media.update(status.noise, status.playback).err().map(|e| e.to_string());
         }
     }
 }
@@ -251,7 +246,7 @@ mod tests {
                 rx,
                 |_, id| {
                     opened.send(id).unwrap();
-                    Ok(output.clone())
+                    Ok(Arc::clone(&output))
                 },
                 |status| {
                     let active = Arc::strong_count(&output) > 1;
@@ -267,10 +262,7 @@ mod tests {
         send(Command::Next);
         let (playing, active) = snapshot();
         assert!(active);
-        assert_eq!(
-            (playing.noise, playing.playback),
-            (Noise::Pink, Playback::Playing)
-        );
+        assert_eq!((playing.noise, playing.playback), (Noise::Pink, Playback::Playing));
         let first = generations.recv_timeout(timeout).unwrap();
         send(Command::Pause);
         let (paused, fading) = snapshot();
@@ -283,10 +275,7 @@ mod tests {
         send(Command::Previous);
         let (playing, active) = snapshot();
         assert!(active);
-        assert_eq!(
-            (playing.noise, playing.playback),
-            (Noise::White, Playback::Playing)
-        );
+        assert_eq!((playing.noise, playing.playback), (Noise::White, Playback::Playing));
         let second = generations.recv_timeout(timeout).unwrap();
         assert_ne!(first, second);
         send(Command::OutputFailed(first));

@@ -1,10 +1,13 @@
-use super::OutputError;
+#![forbid(unsafe_code)]
+
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
 use std::sync::{
     Arc,
     atomic::{AtomicU8, Ordering},
 };
+
+use super::OutputError;
 fn fatal_audio_error(kind: cpal::ErrorKind) -> bool {
     !matches!(
         kind,
@@ -39,16 +42,11 @@ impl BrownHighPass {
         y as f32
     }
 }
-pub(super) fn open(
-    state: Arc<AtomicU8>,
-    failed: impl Fn() + Send + 'static,
-) -> Result<cpal::Stream, OutputError> {
+pub(super) fn open(state: Arc<AtomicU8>, failed: impl Fn() + Send + 'static) -> Result<cpal::Stream, OutputError> {
     let device = cpal::default_host()
         .default_output_device()
         .ok_or(OutputError::NoDevice)?;
-    let config = device
-        .default_output_config()
-        .map_err(|_| OutputError::Configuration)?;
+    let config = device.default_output_config().map_err(|_| OutputError::Configuration)?;
     let channels = usize::from(config.channels());
     let sample = generator(state, channels, config.sample_rate());
     let err = move |e: cpal::Error| {
@@ -174,27 +172,21 @@ mod tests {
                 differences += (value - previous).powi(2);
                 previous = value;
             }
-            assert!(
-                (0.012..0.030).contains(&(energy / 48_000.0).sqrt()),
-                "{noise:?} RMS"
-            );
-            assert!(
-                roughness.contains(&(differences / energy)),
-                "{noise:?} spectrum"
-            );
+            assert!((0.012..0.030).contains(&(energy / 48_000.0).sqrt()), "{noise:?} RMS");
+            assert!(roughness.contains(&(differences / energy)), "{noise:?} spectrum");
         }
     }
 
     #[test]
     fn generator_fades_in_switches_at_zero_and_fades_to_silence() {
         let mode = Arc::new(AtomicU8::new(0));
-        let mut sample = generator(mode.clone(), 1, 12_800);
+        let mut sample = generator(Arc::clone(&mode), 1, 12_800);
         for _ in 0..256 {
             assert_eq!(sample(0), 0.0);
         }
         mode.store(Noise::White as u8, Ordering::Relaxed);
         let reference_mode = Arc::new(AtomicU8::new(Noise::White as u8));
-        let mut reference = generator(reference_mode.clone(), 1, 50);
+        let mut reference = generator(Arc::clone(&reference_mode), 1, 50);
         assert_eq!(sample(0), reference(0));
         for frame in 1..=256 {
             assert_eq!(sample(0), reference(0) * (frame as f32 / 256.0));
@@ -226,7 +218,7 @@ mod tests {
 
         let mode = Arc::new(AtomicU8::new(super::super::Noise::White as u8));
         let (error_tx, error_rx) = mpsc::channel();
-        let output = open(mode.clone(), move || {
+        let output = open(Arc::clone(&mode), move || {
             let _ = error_tx.send(());
         })
         .unwrap();
@@ -247,10 +239,7 @@ mod tests {
             CaptureEnd::Failed(error) => panic!("{error}"),
             CaptureEnd::Cancelled => panic!("capture cancelled"),
         }
-        assert!(matches!(
-            error_rx.try_recv(),
-            Err(mpsc::TryRecvError::Empty)
-        ));
+        assert!(matches!(error_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
         drop(output);
     }
 

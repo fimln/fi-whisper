@@ -1,4 +1,5 @@
-use crate::config::{self, DeepSeekConfig, GoogleConfig, Language};
+#![forbid(unsafe_code)]
+
 use googleapis_tonic_google_cloud_speech_v2::google::cloud::speech::v2 as api;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -10,6 +11,8 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
+
+use crate::config::{self, DeepSeekConfig, GoogleConfig, Language};
 
 pub const DEEPSEEK_USAGE_KEY: &str = "deepseek:api";
 pub(crate) const INVALID_PROJECT_ID: &str = "Periksa Project ID Google Cloud di Pengaturan.";
@@ -69,25 +72,28 @@ impl Session {
         let (audio, rx) = mpsc::channel(AUDIO_BUFFER_CHUNKS);
         let (cancel, mut cancelled) = watch::channel(false);
         let sent = Arc::new(AtomicU64::new(0));
-        let thread = std::thread::Builder::new().name("fi-whisper-cloud".into()).spawn(move || {
-            let result = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(runtime) => {
-                    let result = runtime.block_on(async {
-                    tokio::select! {
-                        biased;
-                        _ = cancelled.changed() => Err("Sesi cloud dibatalkan.".into()),
-                        result = tokio::time::timeout(Duration::from_secs(165), task(rx, sent.clone())) =>
-                            result.unwrap_or_else(|_| Err("Batas waktu cloud terlampaui.".into())),
+        let thread = std::thread::Builder::new()
+            .name("fi-whisper-cloud".into())
+            .spawn(move || {
+                let result = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    Ok(runtime) => {
+                        let result = runtime.block_on(async {
+                            tokio::select! {
+                                biased;
+                                _ = cancelled.changed() => Err("Sesi cloud dibatalkan.".into()),
+                                result = tokio::time::timeout(Duration::from_secs(165), task(rx, Arc::clone(&sent))) =>
+                                    result.unwrap_or_else(|_| Err("Batas waktu cloud terlampaui.".into())),
+                            }
+                        });
+                        runtime.shutdown_background();
+                        result
                     }
-                    });
-                    runtime.shutdown_background();
-                    result
-                }
-                Err(_) => Err("Runtime cloud gagal dibuat.".into()),
-            };
-            let usage = settle(reservation, sent.load(Ordering::Relaxed).div_ceil(32000));
-            done(usage.and(result));
-        }).map_err(|_| "Thread cloud gagal dibuat; reservasi penggunaan tetap dihitung.".to_owned())?;
+                    Err(_) => Err("Runtime cloud gagal dibuat.".into()),
+                };
+                let usage = settle(reservation, sent.load(Ordering::Relaxed).div_ceil(32000));
+                done(usage.and(result));
+            })
+            .map_err(|_| "Thread cloud gagal dibuat; reservasi penggunaan tetap dihitung.".to_owned())?;
         Ok(Self {
             audio: Some(audio),
             cancel,
@@ -128,14 +134,7 @@ pub fn validate(c: &GoogleConfig) -> Result<(), String> {
 }
 
 async fn token() -> Result<String, String> {
-    let path = std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("APPDATA").map(|p| {
-                std::path::PathBuf::from(p).join("gcloud/application_default_credentials.json")
-            })
-        })
-        .ok_or("Lokasi ADC tidak tersedia.")?;
+    let path = config::google_adc_path().ok_or("Lokasi ADC tidak tersedia.")?;
     let bytes = tokio::task::spawn_blocking(move || std::fs::read(path))
         .await
         .map_err(|_| "Pembacaan ADC gagal.")?
@@ -147,17 +146,11 @@ async fn token() -> Result<String, String> {
         }
         *cache = None;
     }
-    let adc: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|_| "File ADC tidak valid.")?;
+    let adc: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| "File ADC tidak valid.")?;
     if adc["type"] != "authorized_user" {
         return Err("Gunakan ADC pengguna dari gcloud auth application-default login.".into());
     }
-    let field = |key: &str| {
-        adc[key]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or("ADC tidak lengkap.")
-    };
+    let field = |key: &str| adc[key].as_str().filter(|s| !s.is_empty()).ok_or("ADC tidak lengkap.");
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
         .redirect(reqwest::redirect::Policy::none())
@@ -176,22 +169,15 @@ async fn token() -> Result<String, String> {
         .await
         .map_err(|_| "Tidak dapat menghubungi Google untuk autentikasi.")?;
     if !response.status().is_success() {
-        return Err(
-            "Login ADC gagal. Jalankan ulang gcloud auth application-default login.".into(),
-        );
+        return Err("Login ADC gagal. Jalankan ulang gcloud auth application-default login.".into());
     }
-    let value: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|_| "Respons autentikasi tidak valid.")?;
+    let value: serde_json::Value = response.json().await.map_err(|_| "Respons autentikasi tidak valid.")?;
     let access = value["access_token"]
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or("Token ADC tidak tersedia.")?
         .to_owned();
-    if let Some(lifetime) = value["expires_in"]
-        .as_u64()
-        .and_then(|s| s.checked_sub(180))
+    if let Some(lifetime) = value["expires_in"].as_u64().and_then(|s| s.checked_sub(180))
         && let Some(usable_until) = requested_at.checked_add(Duration::from_secs(lifetime))
     {
         *TOKEN_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedToken {
@@ -210,14 +196,11 @@ async fn recognize(
     sent: Arc<AtomicU64>,
 ) -> Result<String, String> {
     use api::streaming_recognize_request::StreamingRequest;
-    let endpoint = tonic::transport::Endpoint::from_shared(format!(
-        "https://{}-speech.googleapis.com",
-        c.region
-    ))
-    .map_err(|_| "Endpoint tidak valid.")?
-    .tls_config(tonic::transport::ClientTlsConfig::new().with_native_roots())
-    .map_err(|_| "TLS cloud gagal dibuat.")?
-    .connect_timeout(Duration::from_secs(8));
+    let endpoint = tonic::transport::Endpoint::from_shared(format!("https://{}-speech.googleapis.com", c.region))
+        .map_err(|_| "Endpoint tidak valid.")?
+        .tls_config(tonic::transport::ClientTlsConfig::new().with_native_roots())
+        .map_err(|_| "TLS cloud gagal dibuat.")?
+        .connect_timeout(Duration::from_secs(8));
     let (access, channel) = tokio::try_join!(token(), async {
         endpoint
             .connect()
@@ -227,34 +210,26 @@ async fn recognize(
     let mut client = api::speech_client::SpeechClient::new(channel);
     let (tx, rx) = mpsc::channel(2);
     tx.send(api::StreamingRecognizeRequest {
-        recognizer: format!(
-            "projects/{}/locations/{}/recognizers/_",
-            c.project, c.region
-        ),
-        streaming_request: Some(StreamingRequest::StreamingConfig(
-            api::StreamingRecognitionConfig {
-                config: Some(api::RecognitionConfig {
-                    model: "chirp_3".into(),
-                    language_codes: vec![language.chirp_code().into()],
-                    decoding_config: Some(
-                        api::recognition_config::DecodingConfig::ExplicitDecodingConfig(
-                            api::ExplicitDecodingConfig {
-                                encoding: api::explicit_decoding_config::AudioEncoding::Linear16
-                                    as i32,
-                                sample_rate_hertz: 16000,
-                                audio_channel_count: 1,
-                            },
-                        ),
-                    ),
-                    features: Some(api::RecognitionFeatures {
-                        enable_automatic_punctuation: true,
-                        ..Default::default()
-                    }),
+        recognizer: format!("projects/{}/locations/{}/recognizers/_", c.project, c.region),
+        streaming_request: Some(StreamingRequest::StreamingConfig(api::StreamingRecognitionConfig {
+            config: Some(api::RecognitionConfig {
+                model: "chirp_3".into(),
+                language_codes: vec![language.chirp_code().into()],
+                decoding_config: Some(api::recognition_config::DecodingConfig::ExplicitDecodingConfig(
+                    api::ExplicitDecodingConfig {
+                        encoding: api::explicit_decoding_config::AudioEncoding::Linear16 as i32,
+                        sample_rate_hertz: 16000,
+                        audio_channel_count: 1,
+                    },
+                )),
+                features: Some(api::RecognitionFeatures {
+                    enable_automatic_punctuation: true,
                     ..Default::default()
                 }),
                 ..Default::default()
-            },
-        )),
+            }),
+            ..Default::default()
+        })),
     })
     .await
     .map_err(|_| "Stream cloud tertutup.")?;
@@ -262,18 +237,13 @@ async fn recognize(
     request.set_timeout(Duration::from_secs(145));
     request.metadata_mut().insert(
         "authorization",
-        format!("Bearer {access}")
-            .parse()
-            .map_err(|_| "Token tidak valid.")?,
+        format!("Bearer {access}").parse().map_err(|_| "Token tidak valid.")?,
     );
     request.metadata_mut().insert(
         "x-goog-user-project",
         c.project.parse().map_err(|_| "Project ID tidak valid.")?,
     );
-    let resource = format!(
-        "recognizer=projects/{}/locations/{}/recognizers/_",
-        c.project, c.region
-    );
+    let resource = format!("recognizer=projects/{}/locations/{}/recognizers/_", c.project, c.region);
     request.metadata_mut().insert(
         "x-goog-request-params",
         resource.parse().map_err(|_| "Recognizer tidak valid.")?,
@@ -298,11 +268,7 @@ async fn recognize(
         Ok::<_, String>(())
     };
     let receiving = async {
-        let mut stream = client
-            .streaming_recognize(request)
-            .await
-            .map_err(status)?
-            .into_inner();
+        let mut stream = client.streaming_recognize(request).await.map_err(status)?.into_inner();
         let mut text = String::new();
         let mut last_end = None;
         let mut deadline = None;
@@ -359,10 +325,7 @@ fn status(s: tonic::Status) -> String {
 }
 
 pub fn deepseek_key(c: &DeepSeekConfig) -> Result<String, String> {
-    let env_key = std::env::var("DEEPSEEK_API_KEY")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+    let env_key = config::deepseek_env_key();
     let cfg_key = (!c.api_key.trim().is_empty()).then(|| c.api_key.trim().to_owned());
     let disk_key = || {
         let path = config::config_path()?;
@@ -444,10 +407,7 @@ async fn recognize_deepseek(
     let response = client
         .post("https://api.deepseek.com/v1/tools/asr")
         .header("authorization", format!("Bearer {key}"))
-        .header(
-            "content-type",
-            format!("multipart/form-data; boundary={BOUNDARY}"),
-        )
+        .header("content-type", format!("multipart/form-data; boundary={BOUNDARY}"))
         .body(body)
         .send()
         .await
@@ -461,13 +421,8 @@ async fn recognize_deepseek(
     if !response.status().is_success() {
         return Err(deepseek_status(response.status().as_u16()));
     }
-    let value: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|_| "Respons DeepSeek tidak valid.")?;
-    let text = value["text"]
-        .as_str()
-        .ok_or("Respons DeepSeek tidak valid.")?;
+    let value: serde_json::Value = response.json().await.map_err(|_| "Respons DeepSeek tidak valid.")?;
+    let text = value["text"].as_str().ok_or("Respons DeepSeek tidak valid.")?;
     Ok(crate::transcribe::join_segments([text.to_owned()]))
 }
 
@@ -476,19 +431,15 @@ struct Usage {
     months: BTreeMap<String, BTreeMap<String, u64>>,
 }
 fn month() -> String {
-    let mut t = windows_sys::Win32::Foundation::SYSTEMTIME::default();
-    unsafe {
-        windows_sys::Win32::System::SystemInformation::GetSystemTime(&mut t);
-    }
-    format!("{:04}-{:02}", t.wYear, t.wMonth)
+    let (year, month) = crate::windows::utc_year_month();
+    format!("{year:04}-{month:02}")
 }
 fn read_usage() -> Result<Usage, String> {
     let path = config::app_dir()
         .ok_or("Lokasi penggunaan tidak tersedia.")?
         .join("cloud-usage.json");
     match std::fs::read(path) {
-        Ok(b) => serde_json::from_slice(&b)
-            .map_err(|_| "Penghitung penggunaan rusak; cloud diblokir.".into()),
+        Ok(b) => serde_json::from_slice(&b).map_err(|_| "Penghitung penggunaan rusak; cloud diblokir.".into()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Usage::default()),
         Err(_) => Err("Penghitung penggunaan tidak dapat dibaca.".into()),
     }
@@ -540,12 +491,7 @@ fn reserve(project: &str, monthly_limit_minutes: u32) -> Result<Reservation, Str
 }
 fn settle(r: Reservation, seconds: u64) -> Result<(), String> {
     let mut usage = read_usage()?;
-    let total = usage
-        .months
-        .entry(r.month)
-        .or_default()
-        .entry(r.project)
-        .or_default();
+    let total = usage.months.entry(r.month).or_default().entry(r.project).or_default();
     *total = total.saturating_sub(120).saturating_add(seconds);
     save_usage(&usage)
 }
@@ -562,24 +508,16 @@ mod tests {
             access: "test-token".into(),
             usable_until: now + Duration::from_secs(30),
         };
-        assert_eq!(
-            cached.get(b"test-credentials", now).as_deref(),
-            Some("test-token")
-        );
+        assert_eq!(cached.get(b"test-credentials", now).as_deref(), Some("test-token"));
         assert!(cached.get(b"changed-credentials", now).is_none());
-        assert!(
-            cached
-                .get(b"test-credentials", cached.usable_until)
-                .is_none()
-        );
+        assert!(cached.get(b"test-credentials", cached.usable_until).is_none());
     }
 
     #[test]
     fn startup_buffer_preserves_audio_during_auth_and_connect() {
         let (tx, mut rx) = mpsc::channel(AUDIO_BUFFER_CHUNKS);
         for n in 0..160u16 {
-            tx.try_send(vec![(n % 256) as u8; 3200])
-                .expect("startup buffer");
+            tx.try_send(vec![(n % 256) as u8; 3200]).expect("startup buffer");
         }
         drop(tx);
         for n in 0..160u16 {
@@ -632,12 +570,7 @@ mod tests {
         let started = Instant::now();
         for chunk in chunks {
             let duration = Duration::from_secs_f64(chunk.len() as f64 / 32000.0);
-            session
-                .audio
-                .as_ref()
-                .unwrap()
-                .try_send(chunk)
-                .expect("capture buffer");
+            session.audio.as_ref().unwrap().try_send(chunk).expect("capture buffer");
             std::thread::sleep(duration);
         }
         let stopped = Instant::now();
@@ -684,8 +617,7 @@ mod tests {
     #[test]
     fn invalid_cloud_settings_are_rejected_before_authentication() {
         assert!(validate(&GoogleConfig::default()).is_err());
-        let mut c: GoogleConfig =
-            serde_json::from_str(r#"{"project":"test-project","enabled":false}"#).unwrap();
+        let mut c: GoogleConfig = serde_json::from_str(r#"{"project":"test-project","enabled":false}"#).unwrap();
         assert!(validate(&c).is_ok());
         assert!(serde_json::to_value(&c).unwrap().get("enabled").is_none());
         c.region = "localhost".into();
@@ -737,11 +669,8 @@ mod tests {
     fn cloud_functional() {
         let c = settings();
         let manifest: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("fixtures/fleurs-id/manifest.json"),
-            )
-            .unwrap(),
+            &std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/fleurs-id/manifest.json"))
+                .unwrap(),
         )
         .unwrap();
         let mut errors = 0;
@@ -761,10 +690,7 @@ mod tests {
             "cloud aggregate WER={:.2}% ({errors}/{count})",
             100.0 * errors as f64 / count as f64
         );
-        assert!(
-            run(&c, &vec![0.0; 48000]).trim().is_empty(),
-            "silence hallucination"
-        );
+        assert!(run(&c, &vec![0.0; 48000]).trim().is_empty(), "silence hallucination");
         let mut limited = c.clone();
         limited.monthly_limit_minutes = 0;
         assert!(
@@ -778,12 +704,7 @@ mod tests {
         })
         .unwrap();
         for _ in 0..20 {
-            session
-                .audio
-                .as_ref()
-                .unwrap()
-                .try_send(vec![0; 3200])
-                .unwrap();
+            session.audio.as_ref().unwrap().try_send(vec![0; 3200]).unwrap();
             std::thread::sleep(Duration::from_millis(100));
         }
         let at = Instant::now();
@@ -805,9 +726,6 @@ mod tests {
             .collect();
         let long: Vec<f32> = source.iter().copied().cycle().take(16000 * 120).collect();
         let text = run(&c, &long);
-        assert!(
-            words(&text).len() > 100,
-            "long stream must return multiple utterances"
-        );
+        assert!(words(&text).len() > 100, "long stream must return multiple utterances");
     }
 }

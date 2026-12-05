@@ -33,12 +33,7 @@ fn notice_follows_session_state() {
                 controller::MISSING_MODEL_NOTICE
             })
         );
-        for phase in [
-            Phase::Loading,
-            Phase::Starting,
-            Phase::Recording,
-            Phase::Transcribing,
-        ] {
+        for phase in [Phase::Loading, Phase::Starting, Phase::Recording, Phase::Transcribing] {
             assert!(dictation_notice(phase, error, silence, english).is_none());
         }
     }
@@ -66,10 +61,8 @@ fn error_text_stays_inside_the_original_meter_space() {
         "ADC belum tersedia. Jalankan gcloud auth application-default login.".into(),
         "Login ADC gagal. Jalankan ulang gcloud auth application-default login.".into(),
         "Mesin lokal sudah berhenti. Muat ulang model di Pengaturan.".into(),
-        "Model VAD gagal dimuat (invalid header). Gunakan model Silero GGML untuk whisper.cpp."
-            .into(),
-        "Model ASR gagal dimuat (invalid header). Pastikan file GGML whisper.cpp yang benar."
-            .into(),
+        "Model VAD gagal dimuat (invalid header). Gunakan model Silero GGML untuk whisper.cpp.".into(),
+        "Model ASR gagal dimuat (invalid header). Pastikan file GGML whisper.cpp yang benar.".into(),
         "State ASR gagal dibuat (allocation failed); memori GPU/RAM mungkin tidak cukup.".into(),
         "Model Qwen3-ASR gagal dimuat (tensor shape mismatch).".into(),
         "Folder Qwen3-ASR tidak lengkap: Shard model-00002 tidak ditemukan (models/qwen).".into(),
@@ -98,10 +91,8 @@ fn error_text_stays_inside_the_original_meter_space() {
                             ui.set_width(width);
                             ui.label("00:00");
                             let top = ui.cursor().top();
-                            geometry[1] = egui::Rect::from_min_size(
-                                egui::pos2(ui.min_rect().left(), top),
-                                vec2(width, 40.0),
-                            );
+                            geometry[1] =
+                                egui::Rect::from_min_size(egui::pos2(ui.min_rect().left(), top), vec2(width, 40.0));
                             if original {
                                 ui.add_space(18.0);
                                 ui.allocate_exact_size(vec2(width, 4.0), egui::Sense::hover());
@@ -109,8 +100,7 @@ fn error_text_stays_inside_the_original_meter_space() {
                             } else {
                                 dictation_feedback(ui, phase, 0.5, notice);
                             }
-                            geometry[2] =
-                                dictation_button(ui, true, Some(ACCENT), 120.0, "Mulai dikte").rect;
+                            geometry[2] = dictation_button(ui, true, Some(ACCENT), 120.0, "Mulai dikte").rect;
                         })
                         .response
                         .rect;
@@ -129,20 +119,14 @@ fn error_text_stays_inside_the_original_meter_space() {
                     assert!((1..=2).contains(&t.galley.rows.len()));
                     assert!(geometry[1].expand(0.1).contains_rect(clip));
                     assert!(
-                        clip.expand(0.1)
-                            .contains_rect(t.galley.rect.translate(t.pos.to_vec2())),
+                        clip.expand(0.1).contains_rect(t.galley.rect.translate(t.pos.to_vec2())),
                         "scale={scale}, width={width}, text={text}"
                     );
                 }
                 geometry
             };
             let original = render(Phase::Ready, None, true);
-            for phase in [
-                Phase::Ready,
-                Phase::Loading,
-                Phase::Recording,
-                Phase::Transcribing,
-            ] {
+            for phase in [Phase::Ready, Phase::Loading, Phase::Recording, Phase::Transcribing] {
                 assert_eq!(render(phase, None, false), original);
             }
             for english in [false, true] {

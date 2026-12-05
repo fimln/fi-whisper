@@ -1,8 +1,5 @@
-use crate::audio::{self, Capture, CaptureEnd};
-use crate::cloud;
-use crate::config::{Engine, Language};
-use crate::transcribe::{self, Job, Outcome, Timing, Worker};
-use crate::windows::{self, Inserted, Target};
+#![forbid(unsafe_code)]
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -10,8 +7,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub(crate) const MISSING_MODEL_NOTICE: &str =
-    "Muat model ASR dan VAD di Pengaturan terlebih dahulu.";
+use crate::audio::{self, Capture, CaptureEnd};
+use crate::cloud;
+use crate::config::{Engine, Language};
+use crate::transcribe::{self, Job, Outcome, Timing, Worker};
+use crate::windows::{self, Inserted, Target};
+
+pub(crate) const MISSING_MODEL_NOTICE: &str = "Muat model ASR dan VAD di Pengaturan terlebih dahulu.";
 pub(crate) const NO_SPEECH_NOTICE: &str = "Tidak ada ucapan terdeteksi. Coba dikte lagi.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,21 +124,20 @@ impl Drop for Handle {
     }
 }
 
-pub fn spawn(repaint: impl Fn() + Send + 'static) -> Handle {
+pub fn spawn(repaint: impl Fn() + Send + 'static) -> std::io::Result<Handle> {
     let (tx, rx) = mpsc::channel();
     let mut controller = Controller::new(tx.clone());
-    let status = controller.status.clone();
-    let shutting_down = controller.shutting_down.clone();
+    let status = Arc::clone(&controller.status);
+    let shutting_down = Arc::clone(&controller.shutting_down);
     let thread = thread::Builder::new()
         .name("fi-whisper-controller".into())
-        .spawn(move || controller.run(rx, repaint))
-        .expect("thread controller");
-    Handle {
+        .spawn(move || controller.run(rx, repaint))?;
+    Ok(Handle {
         tx,
         status,
         thread: Some(thread),
         shutting_down,
-    }
+    })
 }
 
 fn spawn_worker(tx: &Sender<Cmd>, generation: u64) -> Worker {
@@ -235,9 +236,7 @@ impl Controller {
     fn run(&mut self, rx: Receiver<Cmd>, repaint: impl Fn()) {
         loop {
             let cmd = match self.worker_deadline {
-                Some(deadline) => {
-                    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                }
+                Some(deadline) => rx.recv_timeout(deadline.saturating_duration_since(Instant::now())),
                 None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
             };
             if self.shutting_down.load(Ordering::SeqCst) {
@@ -271,9 +270,7 @@ impl Controller {
         st.load_time = None;
         st.diagnostics.clear();
         st.note.clear();
-        st.error =
-            "Mesin lokal melewati batas waktu. Tunggu mesin berhenti atau mulai ulang aplikasi."
-                .into();
+        st.error = "Mesin lokal melewati batas waktu. Tunggu mesin berhenti atau mulai ulang aplikasi.".into();
     }
 
     fn st(&self) -> MutexGuard<'_, Status> {
@@ -308,9 +305,7 @@ impl Controller {
                 self.st().recording_since = None;
                 self.st().level = None;
                 let outcome = match result {
-                    Ok(_) if premature => {
-                        Outcome::Failed("Stream berakhir sebelum rekaman selesai.".into())
-                    }
+                    Ok(_) if premature => Outcome::Failed("Stream berakhir sebelum rekaman selesai.".into()),
                     Ok(text) if text.is_empty() => Outcome::NoSpeech,
                     Ok(text) => Outcome::Text(text),
                     Err(e) => Outcome::Failed(e),
@@ -345,8 +340,7 @@ impl Controller {
             Cmd::Cancel => self.cancel(),
             Cmd::Load { engine, asr, vad } => {
                 if self.worker_stalled {
-                    self.st().note =
-                        "Mesin lama masih berhenti; model baru belum dapat dimuat.".into();
+                    self.st().note = "Mesin lama masih berhenti; model baru belum dapat dimuat.".into();
                     return;
                 }
                 let mut st = self.st();
@@ -449,9 +443,12 @@ impl Controller {
             };
             match cloud {
                 Ok(session) => {
-                    let sink = session.audio.as_ref().unwrap().clone();
-                    self.cloud = Some(session);
-                    audio::start_stream(self.mic.clone(), sink, on_end)
+                    if let Some(sink) = session.audio.clone() {
+                        self.cloud = Some(session);
+                        audio::start_stream(self.mic.clone(), sink, on_end)
+                    } else {
+                        Err("Stream cloud tertutup.".into())
+                    }
                 }
                 Err(e) => Err(e),
             }
@@ -465,14 +462,12 @@ impl Controller {
                 st.error.clear();
                 st.note = match (source, self.target) {
                     (Source::Hotkey, Some(_)) => String::new(),
-                    (Source::Hotkey, None) => {
-                        "Tidak ada jendela tujuan; hasil hanya tampil di sini.".into()
-                    }
+                    (Source::Hotkey, None) => "Tidak ada jendela tujuan; hasil hanya tampil di sini.".into(),
                     (Source::Gui, _) => "Hasil hanya tampil di sini.".into(),
                 };
                 st.recording_since = Some(Instant::now());
                 st.captured = Duration::ZERO;
-                st.level = Some(capture.level.clone());
+                st.level = Some(Arc::clone(&capture.level));
                 drop(st);
                 self.capture = Some(capture);
             }
@@ -534,8 +529,7 @@ impl Controller {
             Phase::Transcribing => {
                 self.worker.cancel(self.session);
                 let deadline = Instant::now() + Duration::from_secs(5);
-                self.worker_deadline =
-                    Some(self.worker_deadline.map_or(deadline, |d| d.min(deadline)));
+                self.worker_deadline = Some(self.worker_deadline.map_or(deadline, |d| d.min(deadline)));
                 if let Some(c) = self.capture.take() {
                     c.cancel();
                 }
@@ -569,7 +563,7 @@ impl Controller {
         self.awaiting_capture = false;
         match end {
             CaptureEnd::Done(rec) => {
-                let status = self.status.clone();
+                let status = Arc::clone(&self.status);
                 let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
                 if st.phase == Phase::Recording {
                     st.phase = Phase::Transcribing;
@@ -614,8 +608,7 @@ impl Controller {
                 + match &job {
                     Job::Load { .. } => Duration::from_secs(120),
                     Job::Transcribe { samples, .. } => {
-                        Duration::from_secs(30)
-                            + Duration::from_secs_f64(samples.len() as f64 / 16_000.0 * 2.0)
+                        Duration::from_secs(30) + Duration::from_secs_f64(samples.len() as f64 / 16_000.0 * 2.0)
                     }
                     _ => Duration::from_secs(5),
                 },
@@ -705,10 +698,7 @@ impl Controller {
                     }
                     return;
                 }
-                let total = self
-                    .stopped_at
-                    .take()
-                    .map_or(timing.vad + timing.asr, |t| t.elapsed());
+                let total = self.stopped_at.take().map_or(timing.vad + timing.asr, |t| t.elapsed());
                 let target = self.target.take();
                 let mut st = self.st();
                 st.phase = if st.loaded.as_ref().is_some_and(|x| x.0.is_cloud()) {
@@ -730,7 +720,7 @@ impl Controller {
                         drop(st);
                         if let Some(target) = target {
                             let tx = self.tx.clone();
-                            let shutting_down = self.shutting_down.clone();
+                            let shutting_down = Arc::clone(&self.shutting_down);
                             self.injecting = Some(thread::spawn(move || {
                                 let outcome = windows::insert_text(target, &text, &shutting_down);
                                 let _ = tx.send(Cmd::Inserted { session, outcome });
@@ -894,7 +884,8 @@ mod tests {
         let weak_repaint = Arc::downgrade(&repaint);
         let handle = spawn(move || {
             let _ = &repaint;
-        });
+        })
+        .unwrap();
         let status = Arc::downgrade(&handle.status);
         let sender = handle.tx.clone();
         drop(handle);
@@ -904,8 +895,7 @@ mod tests {
     }
 
     fn recv(rx: &Receiver<Cmd>) -> Cmd {
-        rx.recv_timeout(Duration::from_secs(5))
-            .expect("event worker")
+        rx.recv_timeout(Duration::from_secs(5)).expect("event worker")
     }
 
     fn load_cmd() -> Cmd {

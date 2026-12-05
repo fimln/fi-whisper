@@ -1,6 +1,8 @@
+#![forbid(unsafe_code)]
+
 use eframe::egui::{
-    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Margin,
-    Response, RichText, Sense, Shadow, Stroke, TextStyle, Ui, vec2,
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Margin, Response, RichText,
+    Sense, Shadow, Stroke, TextStyle, Ui, vec2,
 };
 use std::sync::Arc;
 
@@ -19,9 +21,7 @@ pub fn animate_bool_ease(ctx: &egui::Context, id: egui::Id, value: bool, duratio
 
 pub fn animate_color(ctx: &egui::Context, id: egui::Id, target: Color32, duration: f32) -> Color32 {
     let target = egui::Rgba::from(target).to_array();
-    let channels = std::array::from_fn::<_, 4, _>(|i| {
-        ctx.animate_value_with_time(id.with(i), target[i], duration)
-    });
+    let channels = std::array::from_fn::<_, 4, _>(|i| ctx.animate_value_with_time(id.with(i), target[i], duration));
     egui::Rgba::from_rgba_premultiplied(channels[0], channels[1], channels[2], channels[3]).into()
 }
 
@@ -45,22 +45,9 @@ fn motion(ui: &Ui, response: &Response, enabled: bool) -> (f32, f32) {
 
 pub fn interactive(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> Response) -> Response {
     let id = ui.next_auto_id().with("interaction");
-    let previous = ui
-        .ctx()
-        .data(|d| d.get_temp::<(bool, bool)>(id))
-        .unwrap_or_default();
-    let hover = animate_bool_ease(
-        ui.ctx(),
-        id.with("hover"),
-        previous.0 && ui.is_enabled(),
-        HOVER_ANIM,
-    );
-    let press = animate_bool_ease(
-        ui.ctx(),
-        id.with("press"),
-        previous.1 && ui.is_enabled(),
-        PRESS_ANIM,
-    );
+    let previous = ui.ctx().data(|d| d.get_temp::<(bool, bool)>(id)).unwrap_or_default();
+    let hover = animate_bool_ease(ui.ctx(), id.with("hover"), previous.0 && ui.is_enabled(), HOVER_ANIM);
+    let press = animate_bool_ease(ui.ctx(), id.with("press"), previous.1 && ui.is_enabled(), PRESS_ANIM);
     let response = ui
         .scope(|ui| {
             let in_popup = ui
@@ -70,11 +57,7 @@ pub fn interactive(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> Response) -> Respon
             let expansion = if in_popup { 0.0 } else { hover - press };
             let w = &mut ui.visuals_mut().widgets;
             let rest = w.inactive;
-            let fill = mix(
-                mix(rest.bg_fill, w.hovered.bg_fill, hover),
-                w.active.bg_fill,
-                press,
-            );
+            let fill = mix(mix(rest.bg_fill, w.hovered.bg_fill, hover), w.active.bg_fill, press);
             let weak = mix(
                 mix(rest.weak_bg_fill, w.hovered.weak_bg_fill, hover),
                 w.active.weak_bg_fill,
@@ -105,13 +88,8 @@ pub fn interactive(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> Response) -> Respon
     response
 }
 
-pub fn combo(
-    ui: &mut Ui,
-    combo: egui::ComboBox,
-    chevron: &egui::TextureHandle,
-    add: impl FnOnce(&mut Ui),
-) -> Response {
-    let style = ui.style().clone();
+pub fn combo(ui: &mut Ui, combo: egui::ComboBox, chevron: &egui::TextureHandle, add: impl FnOnce(&mut Ui)) -> Response {
+    let style = Arc::clone(ui.style());
     let icon_id = ui.next_auto_id().with("combo-chevron");
     interactive(ui, |ui| {
         let chevron = chevron.id();
@@ -122,10 +100,7 @@ pub fn combo(
                 egui::Image::new((chevron, vec2(13.0, 13.0)))
                     .tint(tint)
                     .rotate(open * std::f32::consts::PI, vec2(0.5, 0.5))
-                    .paint_at(
-                        ui,
-                        egui::Rect::from_center_size(rect.center(), vec2(13.0, 13.0)),
-                    );
+                    .paint_at(ui, egui::Rect::from_center_size(rect.center(), vec2(13.0, 13.0)));
             })
             .truncate()
             .popup_style(egui::style::StyleModifier::new(|style| {
@@ -184,10 +159,7 @@ pub struct Icons {
 impl Icons {
     pub fn load(ctx: &egui::Context) -> Self {
         let load = |name, alpha: &[u8]| {
-            let pixels = alpha
-                .iter()
-                .map(|&a| Color32::from_white_alpha(a))
-                .collect();
+            let pixels = alpha.iter().map(|&a| Color32::from_white_alpha(a)).collect();
             ctx.load_texture(
                 name,
                 egui::ColorImage::new([64, 64], pixels),
@@ -195,34 +167,13 @@ impl Icons {
             )
         };
         Self {
-            github: load(
-                "wire-github",
-                include_bytes!("../assets/icons/wire-github.alpha"),
-            ),
-            home: load(
-                "wire-home",
-                include_bytes!("../assets/icons/wire-home.alpha"),
-            ),
-            minimize: load(
-                "wire-minimize",
-                include_bytes!("../assets/icons/wire-minimize.alpha"),
-            ),
-            close: load(
-                "wire-close",
-                include_bytes!("../assets/icons/wire-close.alpha"),
-            ),
-            chevron: load(
-                "wire-chevron",
-                include_bytes!("../assets/icons/wire-chevron.alpha"),
-            ),
-            check: load(
-                "wire-check",
-                include_bytes!("../assets/icons/wire-check.alpha"),
-            ),
-            caret: load(
-                "wire-caret",
-                include_bytes!("../assets/icons/wire-caret.alpha"),
-            ),
+            github: load("wire-github", include_bytes!("../assets/icons/wire-github.alpha")),
+            home: load("wire-home", include_bytes!("../assets/icons/wire-home.alpha")),
+            minimize: load("wire-minimize", include_bytes!("../assets/icons/wire-minimize.alpha")),
+            close: load("wire-close", include_bytes!("../assets/icons/wire-close.alpha")),
+            chevron: load("wire-chevron", include_bytes!("../assets/icons/wire-chevron.alpha")),
+            check: load("wire-check", include_bytes!("../assets/icons/wire-check.alpha")),
+            caret: load("wire-caret", include_bytes!("../assets/icons/wire-caret.alpha")),
         }
     }
 }
@@ -256,13 +207,7 @@ fn pill(ui: &mut Ui, icon: &egui::TextureHandle, text: Option<&str>, color: Colo
     response
 }
 
-pub fn link_badge(
-    ui: &mut Ui,
-    icon: &egui::TextureHandle,
-    text: Option<&str>,
-    color: Color32,
-    url: &str,
-) {
+pub fn link_badge(ui: &mut Ui, icon: &egui::TextureHandle, text: Option<&str>, color: Color32, url: &str) {
     let response = pill(ui, icon, text, color).on_hover_text(url);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, url));
     if response.clicked() {
@@ -296,22 +241,22 @@ pub fn install(ctx: &egui::Context) {
             .font_data
             .insert(name.into(), Arc::new(FontData::from_static(bytes)));
     }
-    let fallback = fonts.families[&FontFamily::Proportional].clone();
+    let fallback = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
     for name in ["medium", "semibold"] {
         let mut family = vec![name.to_owned()];
         family.extend(fallback.iter().cloned());
         fonts.families.insert(FontFamily::Name(name.into()), family);
     }
-    fonts
-        .families
-        .get_mut(&FontFamily::Proportional)
-        .unwrap()
-        .insert(0, "inter".into());
-    fonts
-        .families
-        .get_mut(&FontFamily::Monospace)
-        .unwrap()
-        .insert(0, "mono".into());
+    if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
+        family.insert(0, "inter".into());
+    }
+    if let Some(family) = fonts.families.get_mut(&FontFamily::Monospace) {
+        family.insert(0, "mono".into());
+    }
     ctx.set_fonts(fonts);
     ctx.options_mut(|options| options.sync_window_theme = false);
     ctx.set_theme(egui::Theme::Dark);
@@ -390,10 +335,7 @@ pub fn card() -> Frame {
 pub fn inset(focused: bool) -> Frame {
     Frame::new()
         .fill(INPUT)
-        .stroke(Stroke::new(
-            1.0,
-            if focused { ACCENT_BORDER } else { BORDER },
-        ))
+        .stroke(Stroke::new(1.0, if focused { ACCENT_BORDER } else { BORDER }))
         .corner_radius(10)
         .inner_margin(Margin::same(13))
 }
@@ -415,40 +357,20 @@ pub fn status_badge(ui: &mut Ui, text: &str, color: Color32, background: Color32
         .corner_radius(99)
         .inner_margin(Margin::symmetric(BADGE_PADDING, 7))
         .show(ui, |ui| {
-            ui.add(
-                egui::Label::new(RichText::new(text).font(medium(12.5)).color(color)).truncate(),
-            );
+            ui.add(egui::Label::new(RichText::new(text).font(medium(12.5)).color(color)).truncate());
         })
         .response
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Status, true, text));
 }
 
-pub fn text_field(
-    ui: &mut Ui,
-    id_salt: &str,
-    text: &mut String,
-    width: f32,
-    hint: &str,
-) -> Response {
+pub fn text_field(ui: &mut Ui, id_salt: &str, text: &mut String, width: f32, hint: &str) -> Response {
     let id = egui::Id::unique(id_salt);
     let hover_key = id.with("hover");
-    let prev_hover = ui
-        .ctx()
-        .data(|d| d.get_temp::<bool>(hover_key))
-        .unwrap_or(false);
+    let prev_hover = ui.ctx().data(|d| d.get_temp::<bool>(hover_key)).unwrap_or(false);
     let focused = ui.memory(|m| m.has_focus(id));
-    let hover = animate_bool_ease(
-        ui.ctx(),
-        hover_key,
-        prev_hover && ui.is_enabled(),
-        HOVER_ANIM,
-    );
+    let hover = animate_bool_ease(ui.ctx(), hover_key, prev_hover && ui.is_enabled(), HOVER_ANIM);
     let focus = animate_bool_ease(ui.ctx(), id.with("focus"), focused, STATE_ANIM);
-    let border = mix(
-        mix(BORDER, ACCENT_BORDER, 0.45 * hover),
-        ACCENT_BORDER,
-        focus,
-    );
+    let border = mix(mix(BORDER, ACCENT_BORDER, 0.45 * hover), ACCENT_BORDER, focus);
     let fill = mix(INPUT, Color32::from_gray(14), 0.5 * hover * (1.0 - focus));
     let response = ui.add(
         egui::TextEdit::singleline(text)
@@ -473,13 +395,7 @@ pub fn text_field(
 
 const ACTION_HEIGHT: f32 = 34.0;
 
-pub fn dictation_button(
-    ui: &mut Ui,
-    enabled: bool,
-    fill: Option<Color32>,
-    width: f32,
-    text: &str,
-) -> Response {
+pub fn dictation_button(ui: &mut Ui, enabled: bool, fill: Option<Color32>, width: f32, text: &str) -> Response {
     ui.scope(|ui| {
         let mut fg = if enabled { TEXT } else { MUTED };
         if let Some(fill) = fill {
@@ -505,21 +421,14 @@ pub fn dictation_button(
         interactive(ui, |ui| {
             ui.add_enabled(
                 enabled,
-                egui::Button::new(RichText::new(text).color(fg))
-                    .min_size(vec2(width, ACTION_HEIGHT)),
+                egui::Button::new(RichText::new(text).color(fg)).min_size(vec2(width, ACTION_HEIGHT)),
             )
         })
     })
     .inner
 }
 
-pub fn action_button(
-    ui: &mut Ui,
-    enabled: bool,
-    accent: bool,
-    min_width: f32,
-    text: &str,
-) -> Response {
+pub fn action_button(ui: &mut Ui, enabled: bool, accent: bool, min_width: f32, text: &str) -> Response {
     ui.scope(|ui| {
         let fg = if !enabled {
             MUTED
@@ -541,8 +450,7 @@ pub fn action_button(
         interactive(ui, |ui| {
             ui.add_enabled(
                 enabled,
-                egui::Button::new(RichText::new(text).color(fg))
-                    .min_size(vec2(min_width, ACTION_HEIGHT)),
+                egui::Button::new(RichText::new(text).color(fg)).min_size(vec2(min_width, ACTION_HEIGHT)),
             )
         })
     })
@@ -616,8 +524,7 @@ mod tests {
         assert!(!frame(vec![button(true), button(false)], false).2);
 
         use egui::epaint::Shape;
-        for (fill, idle, hovered) in [(Some(ACCENT), ACCENT, ACCENT_HOVER), (None, RAISED, BORDER)]
-        {
+        for (fill, idle, hovered) in [(Some(ACCENT), ACCENT, ACCENT_HOVER), (None, RAISED, BORDER)] {
             let ctx = egui::Context::default();
             install(&ctx);
             let mut t = 0.0;
@@ -684,9 +591,7 @@ mod tests {
                         &icons.chevron,
                         |ui| {
                             for (i, label) in labels.iter().enumerate() {
-                                let r = interactive(ui, |ui| {
-                                    ui.selectable_value(&mut selected, i, *label)
-                                });
+                                let r = interactive(ui, |ui| ui.selectable_value(&mut selected, i, *label));
                                 item_rects.push(r.rect);
                             }
                         },
@@ -729,9 +634,7 @@ mod tests {
             let hovered_shape = last_shapes
                 .iter()
                 .find_map(|cs| match &cs.shape {
-                    Shape::Rect(r)
-                        if r.stroke.color == ACCENT_BORDER && r.rect.intersects(target) =>
-                    {
+                    Shape::Rect(r) if r.stroke.color == ACCENT_BORDER && r.rect.intersects(target) => {
                         Some((cs.clip_rect, r.rect))
                     }
                     _ => None,

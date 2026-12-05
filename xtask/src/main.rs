@@ -9,8 +9,8 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let root = repo_root();
-    match dispatch(&root, &args) {
+    let result = repo_root().and_then(|root| dispatch(&root, &args));
+    match result {
         Ok(code) => ExitCode::from((code & 0xFF) as u8),
         Err(err) => {
             eprintln!("Galat: {err}");
@@ -19,11 +19,11 @@ fn main() -> ExitCode {
     }
 }
 
-fn repo_root() -> PathBuf {
+fn repo_root() -> Result<PathBuf, String> {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .expect("xtask berada di bawah root repositori")
-        .to_path_buf()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "xtask tidak berada di bawah root repositori".to_owned())
 }
 
 fn dispatch(root: &Path, args: &[String]) -> Result<i32, String> {

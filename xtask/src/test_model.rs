@@ -10,7 +10,8 @@ use crate::util::{assert_sha256, download_verified, extract_zip, http_client};
 
 const WHISPER_SHA256: &str = "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69";
 const SILERO_SHA256: &str = "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987";
-const RUNTIME_URL: &str = "https://github.com/ggml-org/whisper.cpp/releases/download/b5454/whisper-bin-win-cuda-12.4.0-x64.zip";
+const RUNTIME_URL: &str =
+    "https://github.com/ggml-org/whisper.cpp/releases/download/b5454/whisper-bin-win-cuda-12.4.0-x64.zip";
 const RUNTIME_SHA256: &str = "afef0b881c500958921c3f5523b50e59ee2ec9b6f5cbd25b324c51ed308a957a";
 
 #[derive(Deserialize)]
@@ -63,10 +64,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         .model_dir
         .join("whisper-large-v3-turbo")
         .join("ggml-large-v3-turbo.bin");
-    let vad = opts
-        .model_dir
-        .join("silero-vad-v6.2.0")
-        .join("ggml-silero-v6.2.0.bin");
+    let vad = opts.model_dir.join("silero-vad-v6.2.0").join("ggml-silero-v6.2.0.bin");
     assert_sha256(&asr, WHISPER_SHA256)?;
     assert_sha256(&vad, SILERO_SHA256)?;
 
@@ -75,11 +73,8 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     let downloads = cache.join("downloads");
     let fixtures = root.join("fixtures").join("fleurs-id");
     let backend = if opts.cpu { "cpu" } else { "cuda" };
-    let output = cache
-        .join("runs")
-        .join(format!("{}-{backend}", utc_timestamp()));
-    fs::create_dir_all(&downloads)
-        .map_err(|e| format!("gagal membuat {}: {e}", downloads.display()))?;
+    let output = cache.join("runs").join(format!("{}-{backend}", utc_timestamp()));
+    fs::create_dir_all(&downloads).map_err(|e| format!("gagal membuat {}: {e}", downloads.display()))?;
     fs::create_dir_all(&output).map_err(|e| format!("gagal membuat {}: {e}", output.display()))?;
 
     let client = http_client()?;
@@ -90,26 +85,20 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     }
 
     let cli = find_unique_file(&runtime, "whisper-cli.exe")?;
-    let manifest_raw = fs::read_to_string(fixtures.join("manifest.json"))
-        .map_err(|e| format!("gagal membaca manifest.json: {e}"))?;
-    let manifest: Manifest = serde_json::from_str(&manifest_raw)
-        .map_err(|e| format!("manifest.json tidak valid: {e}"))?;
+    let manifest_raw =
+        fs::read_to_string(fixtures.join("manifest.json")).map_err(|e| format!("gagal membaca manifest.json: {e}"))?;
+    let manifest: Manifest =
+        serde_json::from_str(&manifest_raw).map_err(|e| format!("manifest.json tidak valid: {e}"))?;
 
     if !opts.cpu {
         let dev = Command::new("nvidia-smi")
-            .args([
-                "--query-gpu=name,driver_version,compute_cap",
-                "--format=csv",
-            ])
+            .args(["--query-gpu=name,driver_version,compute_cap", "--format=csv"])
             .output()
             .map_err(|e| format!("nvidia-smi gagal: {e}"))?;
         if !dev.status.success() {
-            return Err(
-                "nvidia-smi gagal. Gunakan --cpu hanya bila memang ingin menguji CPU.".to_string(),
-            );
+            return Err("nvidia-smi gagal. Gunakan --cpu hanya bila memang ingin menguji CPU.".to_string());
         }
-        fs::write(output.join("device.txt"), &dev.stdout)
-            .map_err(|e| format!("gagal menulis device.txt: {e}"))?;
+        fs::write(output.join("device.txt"), &dev.stdout).map_err(|e| format!("gagal menulis device.txt: {e}"))?;
     }
 
     let mut results = Vec::with_capacity(manifest.samples.len());
@@ -152,10 +141,10 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         let gpu_path = PathBuf::from(format!("{}.gpu.csv", prefix.display()));
         let txt_path = PathBuf::from(format!("{}.txt", prefix.display()));
 
-        let stdout_file = File::create(&stdout_path)
-            .map_err(|e| format!("gagal membuat {}: {e}", stdout_path.display()))?;
-        let stderr_file = File::create(&stderr_path)
-            .map_err(|e| format!("gagal membuat {}: {e}", stderr_path.display()))?;
+        let stdout_file =
+            File::create(&stdout_path).map_err(|e| format!("gagal membuat {}: {e}", stdout_path.display()))?;
+        let stderr_file =
+            File::create(&stderr_path).map_err(|e| format!("gagal membuat {}: {e}", stderr_path.display()))?;
 
         let started = Instant::now();
         let mut child = Command::new(&cli)
@@ -202,8 +191,8 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
             ));
         }
 
-        let log = fs::read_to_string(&stderr_path)
-            .map_err(|e| format!("gagal membaca {}: {e}", stderr_path.display()))?;
+        let log =
+            fs::read_to_string(&stderr_path).map_err(|e| format!("gagal membaca {}: {e}", stderr_path.display()))?;
         verify_backend_log(&log, opts.cpu, &stderr_path)?;
 
         let hypothesis = fs::read_to_string(&txt_path)
@@ -220,8 +209,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
             return Err(format!("Aktivitas GPU belum teramati: {}", sample.id));
         }
 
-        let wav_bytes =
-            fs::read(&wav).map_err(|e| format!("gagal membaca {}: {e}", wav.display()))?;
+        let wav_bytes = fs::read(&wav).map_err(|e| format!("gagal membaca {}: {e}", wav.display()))?;
         let audio_seconds = validate_pcm16_wav(&wav_bytes, &wav)?;
         let wer_percent = if words == 0 {
             0.0
@@ -247,10 +235,8 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         });
     }
 
-    let json = serde_json::to_string_pretty(&results)
-        .map_err(|e| format!("gagal serialize hasil JSON: {e}"))?;
-    fs::write(output.join("results.json"), json)
-        .map_err(|e| format!("gagal menulis results.json: {e}"))?;
+    let json = serde_json::to_string_pretty(&results).map_err(|e| format!("gagal serialize hasil JSON: {e}"))?;
+    fs::write(output.join("results.json"), json).map_err(|e| format!("gagal menulis results.json: {e}"))?;
 
     println!(
         "\n{:<12} {:<6} {:>10} {:>10} {:>8}",
@@ -279,9 +265,7 @@ fn parse_args(root: &Path, args: &[String]) -> Result<Options, String> {
             "--self-test" => opts.self_test = true,
             "--model-dir" => {
                 i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| "--model-dir membutuhkan path".to_string())?;
+                let val = args.get(i).ok_or_else(|| "--model-dir membutuhkan path".to_string())?;
                 opts.model_dir = PathBuf::from(val);
             }
             other => {
@@ -304,9 +288,7 @@ pub fn word_error(reference: &str, hypothesis: &str) -> (usize, usize) {
         current[0] = i + 1;
         for (j, h) in hyp_words.iter().enumerate() {
             let cost = usize::from(r != h);
-            current[j + 1] = (previous[j + 1] + 1)
-                .min(current[j] + 1)
-                .min(previous[j] + cost);
+            current[j + 1] = (previous[j + 1] + 1).min(current[j] + 1).min(previous[j] + cost);
         }
         previous = current;
     }
@@ -359,10 +341,7 @@ fn verify_backend_log(log: &str, cpu: bool, stderr_path: &Path) -> Result<(), St
         }
     });
     if !cpu && !has_cuda {
-        return Err(format!(
-            "CUDA tidak terbukti aktif. Baca {}",
-            stderr_path.display()
-        ));
+        return Err(format!("CUDA tidak terbukti aktif. Baca {}", stderr_path.display()));
     }
     if cpu {
         let has_use_gpu_0 = log.lines().any(|line| {
@@ -374,10 +353,7 @@ fn verify_backend_log(log: &str, cpu: bool, stderr_path: &Path) -> Result<(), St
                 .is_some_and(|r| r.starts_with('0'))
         });
         if !has_use_gpu_0 || has_cuda {
-            return Err(format!(
-                "Mode CPU tidak terkonfirmasi. Baca {}",
-                stderr_path.display()
-            ));
+            return Err(format!("Mode CPU tidak terkonfirmasi. Baca {}", stderr_path.display()));
         }
     }
     Ok(())
@@ -460,9 +436,7 @@ fn round3(v: f64) -> f64 {
 }
 
 fn utc_timestamp() -> String {
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
+    let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let total_secs = dur.as_secs();
     let millis = dur.subsec_millis();
     let days = (total_secs / 86_400) as i64;

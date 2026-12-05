@@ -41,8 +41,7 @@ pub fn setup(root: &Path, args: &[String]) -> Result<(), String> {
     let release = parse_release_arg(args)?;
     let target = cuda_dir(root, &release);
     let downloads = root.join(".local").join("downloads");
-    fs::create_dir_all(&downloads)
-        .map_err(|e| format!("gagal membuat {}: {e}", downloads.display()))?;
+    fs::create_dir_all(&downloads).map_err(|e| format!("gagal membuat {}: {e}", downloads.display()))?;
     fs::create_dir_all(&target).map_err(|e| format!("gagal membuat {}: {e}", target.display()))?;
 
     let client = http_client()?;
@@ -101,11 +100,8 @@ pub fn run_cargo(root: &Path, subcmd: &str, args: &[String]) -> Result<i32, Stri
         return Err("CUDA belum ada. Jalankan `cargo xtask setup-cuda`.".to_string());
     }
 
-    let pf86 =
-        env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".to_string());
-    let vs_installer = PathBuf::from(&pf86)
-        .join("Microsoft Visual Studio")
-        .join("Installer");
+    let pf86 = env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".to_string());
+    let vs_installer = PathBuf::from(&pf86).join("Microsoft Visual Studio").join("Installer");
     let vswhere = vs_installer.join("vswhere.exe");
     let vs_out = Command::new(&vswhere)
         .args([
@@ -150,10 +146,7 @@ pub fn run_cargo(root: &Path, subcmd: &str, args: &[String]) -> Result<i32, Stri
         .join("Microsoft")
         .join("CMake")
         .join("Ninja");
-    let existing_path = env_map
-        .get("PATH")
-        .map(|(_, v)| v.clone())
-        .unwrap_or_default();
+    let existing_path = env_map.get("PATH").map(|(_, v)| v.clone()).unwrap_or_default();
     let new_path = format!(
         "{};{};{};{};{}",
         vs_installer.display(),
@@ -257,17 +250,12 @@ fn sync_cuda_dlls(cuda: &Path, out_dir: &Path) -> Result<(), String> {
     for &dll in CUDA_RUNTIME_DLLS {
         let src = bin_dir.join(dll);
         let dst = out_dir.join(dll);
-        let src_meta =
-            fs::metadata(&src).map_err(|e| format!("gagal membaca {}: {e}", src.display()))?;
+        let src_meta = fs::metadata(&src).map_err(|e| format!("gagal membaca {}: {e}", src.display()))?;
         let unchanged = fs::metadata(&dst)
-            .map(|old| {
-                old.len() == src_meta.len() && old.modified().ok() == src_meta.modified().ok()
-            })
+            .map(|old| old.len() == src_meta.len() && old.modified().ok() == src_meta.modified().ok())
             .unwrap_or(false);
         if !unchanged {
-            fs::copy(&src, &dst).map_err(|e| {
-                format!("gagal menyalin {} ke {}: {e}", src.display(), dst.display())
-            })?;
+            fs::copy(&src, &dst).map_err(|e| format!("gagal menyalin {} ke {}: {e}", src.display(), dst.display()))?;
         }
     }
     Ok(())

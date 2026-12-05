@@ -1,7 +1,7 @@
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -20,13 +20,13 @@ use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, GetCurrentProcessId, SetEvent, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, SendInput, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput,
+    VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
-    IsIconic, IsWindow, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, SetWindowLongPtrW,
-    ShowWindow, ShowWindowAsync, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, ShowWindowAsync, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW,
 };
 
 const CF_UNICODETEXT: u32 = 13;
@@ -86,7 +86,7 @@ impl Activation {
             return None;
         }
         let stop = Arc::new(AtomicBool::new(false));
-        let stopping = stop.clone();
+        let stopping = Arc::clone(&stop);
         let event_id = event as isize;
         let thread = std::thread::Builder::new()
             .name("fi-whisper-activate".into())
@@ -215,19 +215,9 @@ pub fn insert_text(target: Target, text: &str, cancelled: &AtomicBool) -> Insert
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    insert_batches(
-        target,
-        text,
-        cancelled,
-        current_target_valid,
-        |inputs| unsafe {
-            SendInput(
-                inputs.len() as u32,
-                inputs.as_ptr(),
-                size_of::<INPUT>() as i32,
-            ) as usize
-        },
-    )
+    insert_batches(target, text, cancelled, current_target_valid, |inputs| unsafe {
+        SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) as usize
+    })
 }
 
 fn insert_batches(
@@ -266,8 +256,7 @@ fn insert_batches(
         if accepted != inputs.len() {
             return if sent == 0 && accepted == 0 {
                 Inserted::Blocked(
-                    "Windows menolak input (mungkin aplikasi tujuan berjalan sebagai administrator)."
-                        .into(),
+                    "Windows menolak input (mungkin aplikasi tujuan berjalan sebagai administrator).".into(),
                 )
             } else {
                 Inserted::Partial { sent, total }
@@ -347,14 +336,7 @@ pub fn request_show_window(hwnd: isize) {
     set_cloaked(hwnd, true);
     let hwnd = hwnd as HWND;
     unsafe {
-        ShowWindowAsync(
-            hwnd,
-            if IsIconic(hwnd) != 0 {
-                SW_RESTORE
-            } else {
-                SW_SHOW
-            },
-        );
+        ShowWindowAsync(hwnd, if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW });
     }
 }
 
@@ -367,14 +349,7 @@ pub fn show_window(hwnd: isize) {
             GWL_EXSTYLE,
             (style & !(WS_EX_TOOLWINDOW as isize)) | WS_EX_APPWINDOW as isize,
         );
-        ShowWindow(
-            hwnd,
-            if IsIconic(hwnd) != 0 {
-                SW_RESTORE
-            } else {
-                SW_SHOW
-            },
-        );
+        ShowWindow(hwnd, if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW });
         SetForegroundWindow(hwnd);
     }
 }
@@ -407,9 +382,7 @@ pub fn copy_text(owner: isize, text: &str) -> Result<(), String> {
                 let format = RegisterClipboardFormatW(wide(name).as_ptr());
                 set_data(format, &[0u16, 0u16])?;
             }
-            let format = RegisterClipboardFormatW(
-                wide("ExcludeClipboardContentFromMonitorProcessing").as_ptr(),
-            );
+            let format = RegisterClipboardFormatW(wide("ExcludeClipboardContentFromMonitorProcessing").as_ptr());
             set_data(format, &[0u16, 0u16])
         })();
         CloseClipboard();
@@ -449,7 +422,7 @@ struct HotkeyBinding {
 static HOTKEY_CALLBACK: Mutex<Option<HotkeyBinding>> = Mutex::new(None);
 
 fn hotkey_event(e: GlobalHotKeyEvent) {
-    let mut binding = HOTKEY_CALLBACK.lock().unwrap();
+    let mut binding = HOTKEY_CALLBACK.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(active) = binding.as_mut()
         && active.id == e.id
         && let Some(callback) = active.callback.upgrade()
@@ -467,8 +440,7 @@ pub struct Hotkeys {
 
 impl Hotkeys {
     pub fn new(on_event: impl Fn(bool) + Send + Sync + 'static) -> Result<Self, String> {
-        let manager = GlobalHotKeyManager::new()
-            .map_err(|e| format!("Shortcut global tidak tersedia: {e}"))?;
+        let manager = GlobalHotKeyManager::new().map_err(|e| format!("Shortcut global tidak tersedia: {e}"))?;
         let callback: Arc<HotkeyCallback> = Arc::new(on_event);
         GlobalHotKeyEvent::set_event_handler(Some(hotkey_event));
         Ok(Self {
@@ -486,7 +458,7 @@ impl Hotkeys {
         if self.active.as_ref().is_some_and(|(h, _)| *h == hotkey) {
             return Ok(());
         }
-        let mut binding = HOTKEY_CALLBACK.lock().unwrap();
+        let mut binding = HOTKEY_CALLBACK.lock().unwrap_or_else(PoisonError::into_inner);
         if self.active.is_some() && binding.as_ref().is_some_and(|active| active.pressed) {
             return Err("Lepaskan shortcut sebelum menggantinya.".into());
         }
@@ -539,7 +511,7 @@ static TRAY_CALLBACK: Mutex<Option<Weak<TrayCallback>>> = Mutex::new(None);
 fn menu_event(e: MenuEvent) {
     let callback = TRAY_CALLBACK
         .lock()
-        .unwrap()
+        .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
         .and_then(Weak::upgrade);
     if let Some(callback) = callback {
@@ -556,7 +528,7 @@ fn menu_event(e: MenuEvent) {
 fn tray_event(e: TrayIconEvent) {
     let callback = TRAY_CALLBACK
         .lock()
-        .unwrap()
+        .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
         .and_then(Weak::upgrade);
     if let TrayIconEvent::Click {
@@ -575,11 +547,11 @@ pub fn create_tray(on_action: impl Fn(TrayAction) + Send + Sync + 'static) -> Re
     let cancel = MenuItem::new("Batalkan rekaman/proses", true, None);
     let quit = MenuItem::new("Keluar", true, None);
     let ids: [MenuId; 3] = [open.id().clone(), cancel.id().clone(), quit.id().clone()];
-    let menu = Menu::with_items(&[&open, &cancel, &PredefinedMenuItem::separator(), &quit])
-        .map_err(|e| e.to_string())?;
+    let menu =
+        Menu::with_items(&[&open, &cancel, &PredefinedMenuItem::separator(), &quit]).map_err(|e| e.to_string())?;
     let icon = TrayIconBuilder::new()
         .with_tooltip("fi-whisper")
-        .with_icon(tray_icon_image())
+        .with_icon(tray_icon_image()?)
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .build()
@@ -588,7 +560,7 @@ pub fn create_tray(on_action: impl Fn(TrayAction) + Send + Sync + 'static) -> Re
         ids,
         action: Box::new(on_action),
     });
-    *TRAY_CALLBACK.lock().unwrap() = Some(Arc::downgrade(&callback));
+    *TRAY_CALLBACK.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&callback));
     MenuEvent::set_event_handler(Some(menu_event));
     TrayIconEvent::set_event_handler(Some(tray_event));
     Ok(Tray {
@@ -598,9 +570,18 @@ pub fn create_tray(on_action: impl Fn(TrayAction) + Send + Sync + 'static) -> Re
     })
 }
 
-fn tray_icon_image() -> tray_icon::Icon {
+fn tray_icon_image() -> Result<tray_icon::Icon, String> {
     let n = crate::theme::LOGO_SIZE as u32;
-    tray_icon::Icon::from_rgba(crate::theme::LOGO_RGBA.to_vec(), n, n).expect("ikon tray valid")
+    tray_icon::Icon::from_rgba(crate::theme::LOGO_RGBA.to_vec(), n, n)
+        .map_err(|e| format!("Ikon tray tidak valid: {e}"))
+}
+
+pub fn utc_year_month() -> (u16, u16) {
+    let mut t = windows_sys::Win32::Foundation::SYSTEMTIME::default();
+    unsafe {
+        windows_sys::Win32::System::SystemInformation::GetSystemTime(&mut t);
+    }
+    (t.wYear, t.wMonth)
 }
 
 pub fn set_auto_startup(enabled: bool) -> Result<(), String> {
@@ -688,10 +669,7 @@ mod tests {
                 frame: ctx.cumulative_frame_nr(),
             };
             let logic = ctx.run_logic(&RawInput::default(), |ctx| assert!(!startup.ready(ctx)));
-            assert!(
-                logic.viewport_commands[&ViewportId::ROOT]
-                    .contains(&ViewportCommand::RequestPaintWhileHidden)
-            );
+            assert!(logic.viewport_commands[&ViewportId::ROOT].contains(&ViewportCommand::RequestPaintWhileHidden));
             let mut passes = 0;
             let _ = ctx.run_ui(RawInput::default(), |ui| {
                 assert!(!startup.ready(ui.ctx()));
@@ -710,7 +688,7 @@ mod tests {
     fn callbacks_release_targets_and_hotkeys_can_be_recreated() {
         let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
         for expected in 1..=2 {
-            let target = calls.clone();
+            let target = Arc::clone(&calls);
             let mut hotkeys = Hotkeys::new(move |_| {
                 target.fetch_add(1, Ordering::SeqCst);
             })
@@ -739,13 +717,9 @@ mod tests {
             drop(hotkeys);
             assert_eq!(Arc::strong_count(&calls), 1);
         }
-        let target = calls.clone();
+        let target = Arc::clone(&calls);
         let callback = Arc::new(TrayCallback {
-            ids: [
-                MenuId::new("open"),
-                MenuId::new("cancel"),
-                MenuId::new("quit"),
-            ],
+            ids: [MenuId::new("open"), MenuId::new("cancel"), MenuId::new("quit")],
             action: Box::new(move |_| {
                 target.fetch_add(1, Ordering::SeqCst);
             }),
@@ -777,16 +751,10 @@ mod tests {
 
         let inputs = unicode_inputs(&['é', '😀']);
         assert_eq!(inputs.len(), 6);
-        let units: Vec<u16> = inputs
-            .iter()
-            .map(|i| unsafe { i.Anonymous.ki.wScan })
-            .collect();
+        let units: Vec<u16> = inputs.iter().map(|i| unsafe { i.Anonymous.ki.wScan }).collect();
         assert_eq!(units, [0xE9, 0xE9, 0xD83D, 0xD83D, 0xDE00, 0xDE00]);
         assert!(inputs.iter().all(|i| unsafe { i.Anonymous.ki.wVk } == 0));
-        let flags: Vec<u32> = inputs
-            .iter()
-            .map(|i| unsafe { i.Anonymous.ki.dwFlags })
-            .collect();
+        let flags: Vec<u32> = inputs.iter().map(|i| unsafe { i.Anonymous.ki.dwFlags }).collect();
         assert_eq!(flags[0], KEYEVENTF_UNICODE);
         assert_eq!(flags[1], KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
     }

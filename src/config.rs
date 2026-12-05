@@ -1,4 +1,7 @@
+#![forbid(unsafe_code)]
+
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -126,11 +129,7 @@ pub struct Vocabulary(String);
 
 impl From<String> for Vocabulary {
     fn from(input: String) -> Self {
-        let cleaned: String = input
-            .chars()
-            .filter(|&c| c != '\0')
-            .take(VOCABULARY_LIMIT)
-            .collect();
+        let cleaned: String = input.chars().filter(|&c| c != '\0').take(VOCABULARY_LIMIT).collect();
         Self(
             cleaned
                 .lines()
@@ -145,6 +144,49 @@ impl From<String> for Vocabulary {
 impl Vocabulary {
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GoogleConfig {
+    pub project: String,
+    pub region: String,
+    pub monthly_limit_minutes: u32,
+}
+
+impl Default for GoogleConfig {
+    fn default() -> Self {
+        Self {
+            project: String::new(),
+            region: "us".into(),
+            monthly_limit_minutes: 600,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeepSeekConfig {
+    pub api_key: String,
+    pub monthly_limit_minutes: u32,
+}
+
+impl fmt::Debug for DeepSeekConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeepSeekConfig")
+            .field("api_key", &if self.api_key.is_empty() { "" } else { "[REDACTED]" })
+            .field("monthly_limit_minutes", &self.monthly_limit_minutes)
+            .finish()
+    }
+}
+
+impl Default for DeepSeekConfig {
+    fn default() -> Self {
+        Self {
+            api_key: String::new(),
+            monthly_limit_minutes: 600,
+        }
     }
 }
 
@@ -198,6 +240,21 @@ pub fn app_dir() -> Option<PathBuf> {
 
 pub fn config_path() -> Option<PathBuf> {
     app_dir().map(|d| d.join("config.json"))
+}
+
+pub fn google_adc_path() -> Option<PathBuf> {
+    std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("gcloud/application_default_credentials.json"))
+        })
+}
+
+pub fn deepseek_env_key() -> Option<String> {
+    std::env::var("DEEPSEEK_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
 }
 
 pub fn load(path: &Path) -> Result<Option<Config>, String> {
@@ -306,12 +363,7 @@ mod tests {
         assert!(validate_qwen_dir(&dir).is_err());
         fs::write(dir.join("second.safetensors"), b"b").unwrap();
         assert!(validate_qwen_dir(&dir).is_ok());
-        for invalid in [
-            "invalid",
-            "{}",
-            r#"{"weight_map":{}}"#,
-            r#"{"weight_map":{"a":42}}"#,
-        ] {
+        for invalid in ["invalid", "{}", r#"{"weight_map":{}}"#, r#"{"weight_map":{"a":42}}"#] {
             fs::write(&index, invalid).unwrap();
             assert!(validate_qwen_dir(&dir).is_err());
         }
@@ -325,10 +377,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(config.vocabulary.as_str(), "UGM\ncuDNN");
-        assert_eq!(
-            serde_json::to_value(&config).unwrap()["vocabulary"],
-            "UGM\ncuDNN"
-        );
+        assert_eq!(serde_json::to_value(&config).unwrap()["vocabulary"], "UGM\ncuDNN");
         assert_eq!(
             Vocabulary::from("é".repeat(VOCABULARY_LIMIT + 1))
                 .as_str()
@@ -378,47 +427,22 @@ mod tests {
         assert!(config.close_to_tray);
         assert!(!config.auto_startup);
     }
-}
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct GoogleConfig {
-    pub project: String,
-    pub region: String,
-    pub monthly_limit_minutes: u32,
-}
-impl Default for GoogleConfig {
-    fn default() -> Self {
-        Self {
-            project: String::new(),
-            region: "us".into(),
-            monthly_limit_minutes: 600,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DeepSeekConfig {
-    pub api_key: String,
-    pub monthly_limit_minutes: u32,
-}
-impl Default for DeepSeekConfig {
-    fn default() -> Self {
-        Self {
-            api_key: String::new(),
-            monthly_limit_minutes: 600,
-        }
-    }
-}
-
-#[cfg(test)]
-mod language_tests {
-    use super::Language;
     #[test]
     fn chirp_language_codes() {
         assert_eq!(Language::English.chirp_code(), "en-US");
         assert_eq!(Language::Indonesian.chirp_code(), "id-ID");
         assert_eq!(Language::Auto.chirp_code(), "id-ID");
+    }
+
+    #[test]
+    fn deepseek_debug_redacts_api_key() {
+        let cfg = DeepSeekConfig {
+            api_key: "sk-secret-123".into(),
+            monthly_limit_minutes: 600,
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(!rendered.contains("sk-secret-123"));
+        assert!(rendered.contains("[REDACTED]"));
     }
 }

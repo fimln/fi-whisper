@@ -15,8 +15,7 @@ pub fn http_client() -> Result<Client, String> {
 }
 
 pub fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut file =
-        File::open(path).map_err(|e| format!("gagal membuka {}: {e}", path.display()))?;
+    let mut file = File::open(path).map_err(|e| format!("gagal membuka {}: {e}", path.display()))?;
     let mut ctx = Context::new(&SHA256);
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -59,8 +58,7 @@ pub fn download_verified(
         return Ok(());
     }
     if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("gagal membuat {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|e| format!("gagal membuat {}: {e}", parent.display()))?;
     }
     match label {
         Some(text) => println!("Mengunduh {text}"),
@@ -79,10 +77,8 @@ pub fn download_verified(
         .map_err(|e| format!("gagal mengunduh {url}: {e}"))?;
 
     let write_res = (|| -> Result<(), String> {
-        let mut out =
-            File::create(&part).map_err(|e| format!("gagal membuat {}: {e}", part.display()))?;
-        io::copy(&mut resp, &mut out)
-            .map_err(|e| format!("gagal menulis {}: {e}", part.display()))?;
+        let mut out = File::create(&part).map_err(|e| format!("gagal membuat {}: {e}", part.display()))?;
+        io::copy(&mut resp, &mut out).map_err(|e| format!("gagal menulis {}: {e}", part.display()))?;
         out.flush()
             .map_err(|e| format!("gagal flush {}: {e}", part.display()))?;
         Ok(())
@@ -100,21 +96,14 @@ pub fn download_verified(
     if dest.exists() {
         fs::remove_file(dest).map_err(|e| format!("gagal menimpa {}: {e}", dest.display()))?;
     }
-    fs::rename(&part, dest).map_err(|e| {
-        format!(
-            "gagal memindahkan {} ke {}: {e}",
-            part.display(),
-            dest.display()
-        )
-    })?;
+    fs::rename(&part, dest).map_err(|e| format!("gagal memindahkan {} ke {}: {e}", part.display(), dest.display()))?;
     Ok(())
 }
 
 pub fn extract_zip(archive_path: &Path, dest: &Path, strip_top_dir: bool) -> Result<(), String> {
-    let file = File::open(archive_path)
-        .map_err(|e| format!("gagal membuka arsip {}: {e}", archive_path.display()))?;
-    let mut archive = ZipArchive::new(file)
-        .map_err(|e| format!("arsip ZIP tidak valid {}: {e}", archive_path.display()))?;
+    let file = File::open(archive_path).map_err(|e| format!("gagal membuka arsip {}: {e}", archive_path.display()))?;
+    let mut archive =
+        ZipArchive::new(file).map_err(|e| format!("arsip ZIP tidak valid {}: {e}", archive_path.display()))?;
     fs::create_dir_all(dest).map_err(|e| format!("gagal membuat {}: {e}", dest.display()))?;
 
     for i in 0..archive.len() {
@@ -138,17 +127,13 @@ pub fn extract_zip(archive_path: &Path, dest: &Path, strip_top_dir: bool) -> Res
         }
         let target = dest.join(rel);
         if entry.is_dir() {
-            fs::create_dir_all(&target)
-                .map_err(|e| format!("gagal membuat {}: {e}", target.display()))?;
+            fs::create_dir_all(&target).map_err(|e| format!("gagal membuat {}: {e}", target.display()))?;
         } else {
             if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("gagal membuat {}: {e}", parent.display()))?;
+                fs::create_dir_all(parent).map_err(|e| format!("gagal membuat {}: {e}", parent.display()))?;
             }
-            let mut out = File::create(&target)
-                .map_err(|e| format!("gagal membuat {}: {e}", target.display()))?;
-            io::copy(&mut entry, &mut out)
-                .map_err(|e| format!("gagal mengekstrak {}: {e}", target.display()))?;
+            let mut out = File::create(&target).map_err(|e| format!("gagal membuat {}: {e}", target.display()))?;
+            io::copy(&mut entry, &mut out).map_err(|e| format!("gagal mengekstrak {}: {e}", target.display()))?;
         }
     }
     Ok(())
@@ -167,10 +152,7 @@ mod tests {
         let file = dir.join("hello.txt");
         fs::write(&file, b"abc").unwrap();
         let hash = sha256_file(&file).unwrap();
-        assert_eq!(
-            hash,
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
+        assert_eq!(hash, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         assert!(assert_sha256(&file, &hash.to_uppercase()).is_ok());
         assert!(assert_sha256(&file, "0000").is_err());
         let _ = fs::remove_dir_all(&dir);

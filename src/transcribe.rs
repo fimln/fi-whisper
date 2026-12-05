@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, Once};
 use std::thread;
 use std::time::{Duration, Instant};
 use whisper_rs::{
-    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
-    WhisperVadContext, WhisperVadContextParams, WhisperVadParams,
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState, WhisperVadContext,
+    WhisperVadContextParams, WhisperVadParams,
 };
 
 const SAMPLES_PER_CS: f32 = 160.0;
@@ -87,22 +87,26 @@ impl Worker {
     pub fn spawn(events: impl Fn(Event) + Send + 'static) -> Self {
         let (jobs, rx) = mpsc::channel();
         let (done_tx, done) = mpsc::sync_channel(1);
+        let done_fallback = done_tx.clone();
         let cancelled = Arc::new(AtomicU64::new(0));
-        let flag = cancelled.clone();
-        let thread = thread::Builder::new()
-            .name("fi-whisper-asr".into())
-            .spawn(move || {
-                let result = panic::catch_unwind(AssertUnwindSafe(|| run(rx, flag, &events)));
-                if let Err(payload) = result {
-                    events(Event::Crashed(panic_message(&*payload)));
-                }
-                let _ = done_tx.send(());
-            })
-            .expect("thread worker ASR");
+        let flag = Arc::clone(&cancelled);
+        let thread = match thread::Builder::new().name("fi-whisper-asr".into()).spawn(move || {
+            let result = panic::catch_unwind(AssertUnwindSafe(|| run(rx, flag, &events)));
+            if let Err(payload) = result {
+                events(Event::Crashed(panic_message(&*payload)));
+            }
+            let _ = done_tx.send(());
+        }) {
+            Ok(thread) => Some(thread),
+            Err(_) => {
+                let _ = done_fallback.send(());
+                None
+            }
+        };
         Self {
             jobs,
             cancelled,
-            thread: Some(thread),
+            thread,
             done,
         }
     }
@@ -256,12 +260,7 @@ fn path_str(path: &Path) -> Result<&str, String> {
         .ok_or_else(|| format!("Path model tidak valid: {}", path.display()))
 }
 
-fn load(
-    engine: Engine,
-    asr: &Path,
-    vad: &Path,
-    threads: i32,
-) -> Result<(Models, Option<String>), String> {
+fn load(engine: Engine, asr: &Path, vad: &Path, threads: i32) -> Result<(Models, Option<String>), String> {
     if !vad.is_file() {
         return Err(format!("File model VAD tidak ditemukan: {}", vad.display()));
     }
@@ -271,9 +270,8 @@ fn load(
     let mut vad_params = WhisperVadContextParams::default();
     vad_params.set_n_threads(threads.min(4));
     vad_params.set_use_gpu(false);
-    let vad = WhisperVadContext::new(path_str(vad)?, vad_params).map_err(|e| {
-        format!("Model VAD gagal dimuat ({e}). Gunakan model Silero GGML untuk whisper.cpp.")
-    })?;
+    let vad = WhisperVadContext::new(path_str(vad)?, vad_params)
+        .map_err(|e| format!("Model VAD gagal dimuat ({e}). Gunakan model Silero GGML untuk whisper.cpp."))?;
     let (asr, backend) = match engine {
         Engine::GoogleChirp3 | Engine::DeepSeekAsr => unreachable!(),
         Engine::Whisper => (Asr::Whisper(load_whisper(asr)?), None),
@@ -291,21 +289,17 @@ fn load_whisper(asr: &Path) -> Result<WhisperAsr, String> {
     }
     let mut params = WhisperContextParameters::default();
     params.use_gpu(cfg!(feature = "cuda"));
-    let ctx = WhisperContext::new_with_params(path_str(asr)?, params).map_err(|e| {
-        format!("Model ASR gagal dimuat ({e}). Pastikan file GGML whisper.cpp yang benar.")
-    })?;
-    let state = ctx.create_state().map_err(|e| {
-        format!("State ASR gagal dibuat ({e}); memori GPU/RAM mungkin tidak cukup.")
-    })?;
+    let ctx = WhisperContext::new_with_params(path_str(asr)?, params)
+        .map_err(|e| format!("Model ASR gagal dimuat ({e}). Pastikan file GGML whisper.cpp yang benar."))?;
+    let state = ctx
+        .create_state()
+        .map_err(|e| format!("State ASR gagal dibuat ({e}); memori GPU/RAM mungkin tidak cukup."))?;
     Ok(WhisperAsr { state, ctx })
 }
 
 fn load_qwen(dir: &Path) -> Result<(qwen3_asr::AsrInference, String), String> {
     if !dir.is_dir() {
-        return Err(format!(
-            "Folder model Qwen3-ASR tidak ditemukan: {}",
-            dir.display()
-        ));
+        return Err(format!("Folder model Qwen3-ASR tidak ditemukan: {}", dir.display()));
     }
     crate::config::validate_qwen_dir(dir)
         .map_err(|e| format!("Folder Qwen3-ASR tidak lengkap: {e} ({}).", dir.display()))?;
@@ -371,10 +365,7 @@ fn transcribe(
         return (Outcome::NoSpeech, timing);
     }
     let started = Instant::now();
-    let segments: Vec<(f32, f32)> = match m
-        .vad
-        .segments_from_samples(WhisperVadParams::default(), samples)
-    {
+    let segments: Vec<(f32, f32)> = match m.vad.segments_from_samples(WhisperVadParams::default(), samples) {
         Ok(segs) => segs.map(|s| (s.start, s.end)).collect(),
         Err(e) => return (Outcome::Failed(format!("VAD gagal: {e}")), timing),
     };
@@ -393,9 +384,7 @@ fn transcribe(
     let started = Instant::now();
     let (language, vocabulary) = recognition;
     let result = match &mut m.asr {
-        Asr::Whisper(w) => {
-            run_whisper(w, session, &audio, language, vocabulary, threads, cancelled)
-        }
+        Asr::Whisper(w) => run_whisper(w, session, &audio, language, vocabulary, threads, cancelled),
         Asr::Qwen(q) => run_qwen(q, session, &audio, language, vocabulary, cancelled),
     };
     timing.asr = started.elapsed();
@@ -438,7 +427,7 @@ fn run_whisper(
     params.set_print_timestamps(false);
     params.set_suppress_nst(true);
     let abort = AbortData {
-        cancelled: cancelled.clone(),
+        cancelled: Arc::clone(cancelled),
         session,
     };
     unsafe {
@@ -464,7 +453,7 @@ fn run_qwen(
     vocabulary: &str,
     cancelled: &Arc<AtomicU64>,
 ) -> Result<String, String> {
-    let flag = cancelled.clone();
+    let flag = Arc::clone(cancelled);
     let mut options = qwen3_asr::TranscribeOptions::default()
         .with_max_new_tokens(QWEN_MAX_TOKENS)
         .with_abort(move || flag.load(Ordering::SeqCst) >= session);
@@ -472,9 +461,7 @@ fn run_qwen(
     if let Some(name) = language.qwen_name() {
         options = options.with_language(name);
     }
-    let result = q
-        .transcribe_samples(audio, options)
-        .map_err(|e| format!("{e:#}"))?;
+    let result = q.transcribe_samples(audio, options).map_err(|e| format!("{e:#}"))?;
     Ok(clean_qwen_text(&result.text))
 }
 
@@ -526,16 +513,9 @@ unsafe extern "C" fn log_callback(
     }
     let line = unsafe { CStr::from_ptr(text) }.to_string_lossy();
     let line = line.trim();
-    let keep = [
-        "backend",
-        "CUDA",
-        "GPU",
-        "Device ",
-        "use gpu",
-        "compute capability",
-    ]
-    .iter()
-    .any(|k| line.contains(k));
+    let keep = ["backend", "CUDA", "GPU", "Device ", "use gpu", "compute capability"]
+        .iter()
+        .any(|k| line.contains(k));
     if keep
         && let Ok(mut log) = LOG.lock()
         && log.len() < 40
@@ -545,9 +525,7 @@ unsafe extern "C" fn log_callback(
 }
 
 fn take_log() -> Vec<String> {
-    LOG.lock()
-        .map(|mut l| std::mem::take(&mut *l))
-        .unwrap_or_default()
+    LOG.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default()
 }
 
 fn backend_summary(log: &[String]) -> String {
@@ -573,7 +551,7 @@ mod tests {
         let worker = Worker::spawn(move |_| {
             let _ = &target;
         });
-        let cancelled = worker.cancelled.clone();
+        let cancelled = Arc::clone(&worker.cancelled);
         drop(worker);
         assert_eq!(cancelled.load(Ordering::SeqCst), u64::MAX);
         assert!(weak.upgrade().is_none());
@@ -584,12 +562,7 @@ mod tests {
         let (entered, started) = mpsc::channel();
         let (release, wait) = mpsc::channel();
         let worker = Worker::spawn(|_| {});
-        worker
-            .send(Job::Block {
-                entered,
-                release: wait,
-            })
-            .unwrap();
+        worker.send(Job::Block { entered, release: wait }).unwrap();
         started.recv_timeout(Duration::from_secs(5)).unwrap();
         let at = Instant::now();
         drop(worker);
@@ -612,8 +585,7 @@ mod tests {
         assert_eq!(text, "Halo, dunia. Apa kabar?");
         assert_eq!(join_segments(["   ".to_owned()]), "");
 
-        let e =
-            "Inference failed: DriverError(CUDA_ERROR_UNSUPPORTED_PTX_VERSION, \"the provided\")";
+        let e = "Inference failed: DriverError(CUDA_ERROR_UNSUPPORTED_PTX_VERSION, \"the provided\")";
         assert_eq!(short_error(e), "CUDA_ERROR_UNSUPPORTED_PTX_VERSION");
         assert_eq!(short_error("no device"), "no device");
 
@@ -716,15 +688,10 @@ mod tests {
             .send(Job::Load {
                 engine,
                 asr: models.join(engine.default_name()),
-                vad: models
-                    .join(crate::config::VAD_DIR)
-                    .join(crate::config::VAD_FILE),
+                vad: models.join(crate::config::VAD_DIR).join(crate::config::VAD_FILE),
             })
             .unwrap();
-        match rx
-            .recv_timeout(Duration::from_secs(120))
-            .expect("worker deadline")
-        {
+        match rx.recv_timeout(Duration::from_secs(120)).expect("worker deadline") {
             Event::Loaded { backend, took, .. } => {
                 eprintln!("backend={backend} load={took:?}");
                 if cfg!(all(feature = "cuda", feature = "qwen-cuda")) {
@@ -743,20 +710,13 @@ mod tests {
                 vocabulary: String::new(),
             })
             .unwrap();
-        let Event::Finished { outcome, .. } = rx
-            .recv_timeout(Duration::from_secs(120))
-            .expect("worker deadline")
+        let Event::Finished { outcome, .. } = rx.recv_timeout(Duration::from_secs(120)).expect("worker deadline")
         else {
             panic!()
         };
-        assert!(
-            matches!(outcome, Outcome::NoSpeech),
-            "silence produced text"
-        );
-        let manifest: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(root.join("fixtures/fleurs-id/manifest.json")).unwrap(),
-        )
-        .unwrap();
+        assert!(matches!(outcome, Outcome::NoSpeech), "silence produced text");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("fixtures/fleurs-id/manifest.json")).unwrap()).unwrap();
         let fixtures = manifest["samples"].as_array().unwrap();
         let mut latencies = Vec::new();
         let mut audio_seconds = 0.0;
@@ -774,11 +734,8 @@ mod tests {
                         vocabulary: String::new(),
                     })
                     .unwrap();
-                let Event::Finished {
-                    outcome, timing, ..
-                } = rx
-                    .recv_timeout(Duration::from_secs(120))
-                    .expect("worker deadline")
+                let Event::Finished { outcome, timing, .. } =
+                    rx.recv_timeout(Duration::from_secs(120)).expect("worker deadline")
                 else {
                     panic!("expected transcription event")
                 };
@@ -838,9 +795,7 @@ mod tests {
                 vocabulary: String::new(),
             })
             .unwrap();
-        let Event::Finished { outcome, .. } = rx
-            .recv_timeout(Duration::from_secs(120))
-            .expect("worker deadline")
+        let Event::Finished { outcome, .. } = rx.recv_timeout(Duration::from_secs(120)).expect("worker deadline")
         else {
             panic!()
         };
@@ -863,9 +818,7 @@ mod tests {
         thread::sleep(Duration::from_millis(100));
         let cancelled_at = Instant::now();
         worker.cancel(101);
-        let Event::Finished { outcome, .. } = rx
-            .recv_timeout(Duration::from_secs(120))
-            .expect("worker deadline")
+        let Event::Finished { outcome, .. } = rx.recv_timeout(Duration::from_secs(120)).expect("worker deadline")
         else {
             panic!()
         };
@@ -884,16 +837,11 @@ mod tests {
                 vocabulary: String::new(),
             })
             .unwrap();
-        let Event::Finished { outcome, .. } = rx
-            .recv_timeout(Duration::from_secs(120))
-            .expect("worker deadline")
+        let Event::Finished { outcome, .. } = rx.recv_timeout(Duration::from_secs(120)).expect("worker deadline")
         else {
             panic!()
         };
-        assert!(
-            matches!(outcome, Outcome::NoSpeech),
-            "synthetic noise produced text"
-        );
+        assert!(matches!(outcome, Outcome::NoSpeech), "synthetic noise produced text");
         worker
             .send(Job::Load {
                 engine: Engine::GoogleChirp3,
@@ -902,8 +850,7 @@ mod tests {
             })
             .unwrap();
         assert!(matches!(
-            rx.recv_timeout(Duration::from_secs(30))
-                .expect("worker deadline"),
+            rx.recv_timeout(Duration::from_secs(30)).expect("worker deadline"),
             Event::Loaded {
                 engine: Engine::GoogleChirp3,
                 ..

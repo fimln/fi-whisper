@@ -42,20 +42,13 @@ fn render_icons(assets: &Path) -> Result<(), String> {
         let svg = fs::read_to_string(&svg_path)
             .map_err(|e| format!("gagal membaca {}: {e}", svg_path.display()))?
             .replace("<path ", "<path fill=\"#fff\" ");
-        let tree = usvg::Tree::from_str(&svg, &opts)
-            .map_err(|e| format!("SVG {name} tidak valid: {e}"))?;
-        let mut pixmap =
-            Pixmap::new(64, 64).ok_or_else(|| "gagal mengalokasikan pixmap 64x64".to_string())?;
+        let tree = usvg::Tree::from_str(&svg, &opts).map_err(|e| format!("SVG {name} tidak valid: {e}"))?;
+        let mut pixmap = Pixmap::new(64, 64).ok_or_else(|| "gagal mengalokasikan pixmap 64x64".to_string())?;
         let scale = 64.0 / 24.0;
-        resvg::render(
-            &tree,
-            Transform::from_scale(scale, scale),
-            &mut pixmap.as_mut(),
-        );
+        resvg::render(&tree, Transform::from_scale(scale, scale), &mut pixmap.as_mut());
         let rgba = unpremultiply(pixmap.data());
         let out_path = icons_dir.join(format!("{name}-64.rgba"));
-        fs::write(&out_path, rgba)
-            .map_err(|e| format!("gagal menulis {}: {e}", out_path.display()))?;
+        fs::write(&out_path, rgba).map_err(|e| format!("gagal menulis {}: {e}", out_path.display()))?;
     }
     Ok(())
 }
@@ -68,8 +61,7 @@ fn render_logo(root: &Path) -> Result<RgbaImage, String> {
     let font_size = (300 * SS) as f32;
 
     let font_path = root.join("fonts").join("Inter-SemiBold.ttf");
-    let font_data =
-        fs::read(&font_path).map_err(|e| format!("gagal membaca {}: {e}", font_path.display()))?;
+    let font_data = fs::read(&font_path).map_err(|e| format!("gagal membaca {}: {e}", font_path.display()))?;
 
     let mut db = fontdb::Database::new();
     db.load_font_data(font_data);
@@ -94,8 +86,7 @@ fn render_logo(root: &Path) -> Result<RgbaImage, String> {
              <text x="0" y="0" font-family="{family}" font-weight="{weight}" font-size="{font_size}">fi</text>
            </svg>"#
     );
-    let probe_tree = usvg::Tree::from_str(&probe_svg, &opts)
-        .map_err(|e| format!("gagal mengukur teks logo: {e}"))?;
+    let probe_tree = usvg::Tree::from_str(&probe_svg, &opts).map_err(|e| format!("gagal mengukur teks logo: {e}"))?;
     let bbox = probe_tree
         .root()
         .bounding_box()
@@ -124,22 +115,15 @@ fn render_logo(root: &Path) -> Result<RgbaImage, String> {
            </svg>"##
     );
 
-    let tree =
-        usvg::Tree::from_str(&logo_svg, &opts).map_err(|e| format!("SVG logo tidak valid: {e}"))?;
+    let tree = usvg::Tree::from_str(&logo_svg, &opts).map_err(|e| format!("SVG logo tidak valid: {e}"))?;
     let dim = SIZE * SS;
-    let mut pixmap =
-        Pixmap::new(dim, dim).ok_or_else(|| "gagal mengalokasikan pixmap logo".to_string())?;
+    let mut pixmap = Pixmap::new(dim, dim).ok_or_else(|| "gagal mengalokasikan pixmap logo".to_string())?;
     resvg::render(&tree, Transform::identity(), &mut pixmap.as_mut());
 
     let rgba = unpremultiply(pixmap.data());
-    let hi_res = RgbaImage::from_raw(dim, dim, rgba)
-        .ok_or_else(|| "ukuran buffer RGBA logo tidak cocok".to_string())?;
-    Ok(image::imageops::resize(
-        &hi_res,
-        SIZE,
-        SIZE,
-        FilterType::Lanczos3,
-    ))
+    let hi_res =
+        RgbaImage::from_raw(dim, dim, rgba).ok_or_else(|| "ukuran buffer RGBA logo tidak cocok".to_string())?;
+    Ok(image::imageops::resize(&hi_res, SIZE, SIZE, FilterType::Lanczos3))
 }
 
 fn unpremultiply(premul: &[u8]) -> Vec<u8> {
@@ -179,8 +163,7 @@ fn build_ico(source: &RgbaImage, sizes: &[u32]) -> Result<Vec<u8>, String> {
     let mut offset = 6u32 + 16u32 * u32::from(count);
     for (size, data) in &frames {
         let dim_byte = if *size >= 256 { 0u8 } else { *size as u8 };
-        let byte_len =
-            u32::try_from(data.len()).map_err(|_| "frame ICO terlalu besar".to_string())?;
+        let byte_len = u32::try_from(data.len()).map_err(|_| "frame ICO terlalu besar".to_string())?;
         out.push(dim_byte);
         out.push(dim_byte);
         out.push(0);
@@ -215,8 +198,7 @@ mod tests {
         assert_eq!(&bytes[0..6], &[0, 0, 1, 0, 2, 0]);
         assert_eq!(bytes[6], 16);
         assert_eq!(bytes[22], 0);
-        let first_offset =
-            u32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]) as usize;
+        let first_offset = u32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]) as usize;
         assert_eq!(first_offset, 6 + 32);
         assert_eq!(&bytes[first_offset..first_offset + 8], b"\x89PNG\r\n\x1a\n");
     }
