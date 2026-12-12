@@ -9,7 +9,7 @@ use std::sync::Arc;
 pub const HOVER_ANIM: f32 = 0.14;
 pub const PRESS_ANIM: f32 = 0.07;
 pub const STATE_ANIM: f32 = 0.16;
-pub const CARD_ANIM: f32 = 0.26;
+pub const CARD_ANIM: f32 = 0.38;
 
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     egui::lerp(egui::Rgba::from(a)..=egui::Rgba::from(b), t).into()
@@ -23,6 +23,49 @@ pub fn animate_color(ctx: &egui::Context, id: egui::Id, target: Color32, duratio
     let target = egui::Rgba::from(target).to_array();
     let channels = std::array::from_fn::<_, 4, _>(|i| ctx.animate_value_with_time(id.with(i), target[i], duration));
     egui::Rgba::from_rgba_premultiplied(channels[0], channels[1], channels[2], channels[3]).into()
+}
+
+pub fn spring_progress(t: f32) -> f32 {
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let damping = 1.2_f32;
+    let angle = (std::f32::consts::TAU - damping.recip().atan()) * t;
+    1.0 - (-damping * angle).exp() * (angle.cos() + damping * angle.sin())
+}
+
+pub fn shifted<R>(ui: &mut Ui, offset: egui::Vec2, draw: impl FnOnce(&mut Ui) -> R) -> R {
+    if offset == egui::Vec2::ZERO {
+        return draw(ui);
+    }
+    let layer = ui.layer_id();
+    let start = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
+    let output = draw(ui);
+    ui.ctx().graphics_mut(|g| {
+        let list = g.entry(layer);
+        for i in start.0..list.next_idx().0 {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |s| s.shape.translate(offset));
+        }
+    });
+    output
+}
+
+fn button_depth(ui: &mut Ui, hover: f32, press: f32, draw: impl FnOnce(&mut Ui) -> Response) -> Response {
+    let offset = 1.5 * press - hover * (1.0 - press);
+    let shadow = (hover * (1.0 - press)).max(0.0);
+    let index = (shadow > 0.0).then(|| ui.painter().add(egui::Shape::Noop));
+    let response = shifted(ui, vec2(0.0, offset), draw);
+    if let Some(index) = index {
+        ui.painter().set(
+            index,
+            egui::Shape::rect_filled(
+                response.rect.translate(vec2(0.0, 1.5)),
+                6.0,
+                Color32::from_black_alpha((55.0 * shadow) as u8),
+            ),
+        );
+    }
+    response
 }
 
 fn motion(ui: &Ui, response: &Response, enabled: bool) -> (f32, f32) {
@@ -74,7 +117,17 @@ pub fn interactive(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> Response) -> Respon
                 state.bg_stroke.color = border;
                 state.expansion = expansion;
             }
-            add(ui)
+            if in_popup {
+                add(ui)
+            } else {
+                let depth = ui.ctx().animate_bool_with_time_and_easing(
+                    id.with("depth"),
+                    previous.1 && ui.is_enabled(),
+                    0.14,
+                    spring_progress,
+                );
+                button_depth(ui, hover, depth, add)
+            }
         })
         .inner;
     let current = (
@@ -179,32 +232,41 @@ impl Icons {
 }
 
 fn pill(ui: &mut Ui, icon: &egui::TextureHandle, text: Option<&str>, color: Color32) -> Response {
-    let mut frame = Frame::new()
-        .fill(color.gamma_multiply(0.14))
-        .corner_radius(99)
-        .inner_margin(if text.is_some() {
-            Margin::symmetric(13, 7)
-        } else {
-            Margin::same(9)
-        })
-        .begin(ui);
-    {
-        let ui = &mut frame.content_ui;
-        ui.spacing_mut().item_spacing.x = 6.0;
-        if let Some(text) = text {
-            ui.label(RichText::new(text).font(medium(12.5)).color(color));
+    let id = ui.next_auto_id().with("badge-depth");
+    let previous = ui.ctx().data(|d| d.get_temp::<(f32, f32)>(id)).unwrap_or_default();
+    let (hover, press) = previous;
+    shifted(ui, vec2(0.0, 1.5 * press - hover * (1.0 - press)), |ui| {
+        let mut frame = Frame::new()
+            .fill(color.gamma_multiply(0.14))
+            .corner_radius(99)
+            .inner_margin(if text.is_some() {
+                Margin::symmetric(13, 7)
+            } else {
+                Margin::same(9)
+            })
+            .begin(ui);
+        {
+            let ui = &mut frame.content_ui;
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if let Some(text) = text {
+                ui.label(RichText::new(text).font(medium(12.5)).color(color));
+            }
+            ui.add(egui::Image::new((icon.id(), vec2(16.0, 16.0))).tint(color));
         }
-        ui.add(egui::Image::new((icon.id(), vec2(16.0, 16.0))).tint(color));
-    }
-    let response = frame
-        .allocate_space(ui)
-        .interact(Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    let (hover, press) = motion(ui, &response, true);
-    frame.frame.fill = color.gamma_multiply(0.14 + 0.14 * hover + 0.10 * press);
-    frame.frame.stroke = Stroke::new(1.0, color.gamma_multiply(0.35 * hover));
-    frame.paint(ui);
-    response
+        let response = frame
+            .allocate_space(ui)
+            .interact(Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let (hover, press) = motion(ui, &response, true);
+        frame.frame.fill = color.gamma_multiply(0.14 + 0.14 * hover + 0.10 * press);
+        frame.frame.stroke = Stroke::new(1.0, color.gamma_multiply(0.35 * hover));
+        frame.paint(ui);
+        ui.ctx().data_mut(|d| d.insert_temp(id, (hover, press)));
+        if previous != (hover, press) {
+            ui.ctx().request_repaint();
+        }
+        response
+    })
 }
 
 pub fn link_badge(ui: &mut Ui, icon: &egui::TextureHandle, text: Option<&str>, color: Color32, url: &str) {
@@ -542,22 +604,38 @@ mod tests {
                     },
                 );
                 let painted = output.shapes.iter().find_map(|s| match &s.shape {
-                    Shape::Rect(r) if r.rect.width() >= 100.0 => Some(r.fill),
+                    Shape::Rect(r) if r.rect.width() >= 100.0 && r.fill.is_opaque() => {
+                        Some((r.fill, r.rect.center().y))
+                    }
                     _ => None,
                 });
                 (rect, painted.expect("tombol harus menggambar persegi"))
             };
-            let (rest_rect, rest_fill) = run(vec![]);
+            let (rest_rect, (rest_fill, rest_y)) = run(vec![]);
             assert_eq!(rest_fill, idle);
             run(vec![egui::Event::PointerMoved(rest_rect.center())]);
             let mut fills = Vec::new();
             for _ in 0..14 {
-                let (r, c) = run(vec![]);
+                let (r, (c, _)) = run(vec![]);
                 assert_eq!(r, rest_rect);
                 fills.push(c);
             }
             assert!(fills.iter().any(|&c| c != idle && c != hovered));
             assert_eq!(*fills.last().unwrap(), hovered);
+            let (_, (_, hover_y)) = run(vec![]);
+            assert!(hover_y < rest_y);
+            run(vec![egui::Event::PointerButton {
+                pos: rest_rect.center(),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }]);
+            for _ in 0..12 {
+                run(vec![]);
+            }
+            let (pressed_rect, (_, pressed_y)) = run(vec![]);
+            assert_eq!(pressed_rect, rest_rect);
+            assert!(pressed_y > rest_y);
         }
     }
 

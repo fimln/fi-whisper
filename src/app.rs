@@ -47,11 +47,12 @@ struct App {
     screen_power_error: bool,
     cloud_usage: Option<(std::time::Instant, String, Result<u64, String>)>,
     settings_open: bool,
-    view_changed: Option<std::time::Instant>,
+    view_changed: Option<(std::time::Instant, f32)>,
     icons: theme::Icons,
     window: Arc<Window>,
     startup: Option<windows::StartupWindow>,
     start_in_tray: bool,
+    trim_at: Option<std::time::Instant>,
     _activation: Option<windows::Activation>,
     config: Config,
     config_path: Option<PathBuf>,
@@ -71,12 +72,12 @@ struct App {
     hotkeys: Option<windows::Hotkeys>,
     tray: Option<windows::Tray>,
     tray_error: String,
-    level: f32,
+    meter: Meter,
     level_time: std::time::Instant,
     result_revision: u64,
     result_flash: Option<std::time::Instant>,
     copy_flash: Option<std::time::Instant>,
-    form_changed: Option<std::time::Instant>,
+    form_changed: Option<(std::time::Instant, f32)>,
     rows: [[f32; 2]; 2],
     body_overflows: bool,
 }
@@ -157,6 +158,7 @@ impl App {
             window,
             startup,
             start_in_tray,
+            trim_at: None,
             engine: config.engine,
             asr: config.asr_model.clone().or_else(|| {
                 (!config.engine.is_cloud())
@@ -191,7 +193,7 @@ impl App {
             hotkeys: None,
             tray: None,
             tray_error: String::new(),
-            level: 0.0,
+            meter: Meter::default(),
             level_time: std::time::Instant::now(),
             result_revision: 0,
             result_flash: None,
@@ -335,10 +337,11 @@ impl App {
             .map(|(_, s)| s.as_str())
     }
 
-    fn set_settings_open(&mut self, open: bool) {
+    fn set_settings_open(&mut self, ctx: &egui::Context, open: bool) {
         if self.settings_open != open {
             self.settings_open = open;
-            self.view_changed = Some(std::time::Instant::now());
+            self.view_changed = Some((std::time::Instant::now(), ctx.content_rect().height()));
+            ctx.request_repaint();
             if !open {
                 self.vocabulary_draft = None;
             }
@@ -348,15 +351,35 @@ impl App {
     fn screen(&mut self, root: &mut Ui) {
         let phase = self.core.status().phase;
         if self.settings_open && dictation_expanded(phase) {
-            self.set_settings_open(false);
+            self.set_settings_open(root.ctx(), false);
         }
         if self.settings_open
             && self.vocabulary_draft.is_none()
             && !root.ctx().egui_wants_keyboard_input()
             && root.input(|i| i.key_pressed(egui::Key::Escape))
         {
-            self.set_settings_open(false);
+            self.set_settings_open(root.ctx(), false);
         }
+
+        let mut elapsed = VIEW_DURATION;
+        let mut initial_height = root.ctx().content_rect().height();
+        if let Some((start, height)) = self.view_changed {
+            elapsed = start.elapsed().as_secs_f32();
+            initial_height = height;
+            if elapsed < VIEW_DURATION {
+                root.ctx().request_repaint();
+            } else {
+                self.view_changed = None;
+            }
+        }
+        if dictation_expanded(phase) {
+            self.view_changed = None;
+            elapsed = VIEW_DURATION;
+        }
+        let outgoing = elapsed < VIEW_EXIT;
+        let show_settings = self.settings_open != outgoing;
+        let direction = if self.settings_open { 1.0 } else { -1.0 };
+        let (offset, opacity, mut resize) = view_motion(elapsed);
 
         let header = egui::Panel::top("header")
             .resizable(false)
@@ -376,7 +399,7 @@ impl App {
             .frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::ZERO))
             .show(root, |ui| {
                 egui::ScrollArea::vertical()
-                    .id_salt(("body", self.settings_open))
+                    .id_salt(("body", show_settings))
                     .scroll_bar_visibility(if self.body_overflows {
                         egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
                     } else {
@@ -385,19 +408,36 @@ impl App {
                     .show(ui, |ui| {
                         egui::Frame::new().inner_margin(egui::Margin::same(16)).show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            let fade = 1.0 - flash_amount(ui, self.view_changed, 0.18);
-                            ui.multiply_opacity(0.35 + 0.65 * fade);
+                            let rect = ui.available_rect_before_wrap();
+                            let mut content = ui.new_child(
+                                egui::UiBuilder::new().max_rect(rect.translate(vec2(direction * offset, 0.0))),
+                            );
+                            if outgoing {
+                                content.disable();
+                            }
+                            content.set_opacity(opacity);
                             if !self.config_error.is_empty() {
-                                self.config_error_card(ui);
+                                self.config_error_card(&mut content);
                             }
-                            if self.settings_open {
-                                self.row(ui, 1, Self::input_card, Self::model_card);
+                            if show_settings {
+                                self.row(&mut content, 1, Self::input_card, Self::model_card);
                             } else {
-                                self.main_row(ui);
+                                self.main_row(&mut content);
                             }
+                            ui.allocate_space(vec2(rect.width(), content.min_rect().height()));
                         });
                     })
             });
+        if let Some((start, height)) = self.form_changed {
+            let t = start.elapsed().as_secs_f32() / 0.30;
+            if t >= 1.0 || !self.settings_open {
+                self.form_changed = None;
+            } else if self.view_changed.is_none() {
+                initial_height = height;
+                resize = egui::emath::easing::cubic_in_out(t);
+                root.ctx().request_repaint();
+            }
+        }
         let viewport = root.ctx().content_rect();
         let scroll = body.inner;
         let scale = root.ctx().pixels_per_point();
@@ -416,14 +456,23 @@ impl App {
             let work = windows::monitor_work_area(self.window.hwnd.load(Ordering::SeqCst));
             let limit = work.map_or(height, |area| (area.bottom - area.top) as f32 / scale);
             overflows = (height - limit) * scale >= 0.75;
-            let height = height.min(limit);
+            let target = height.min(limit);
+            let height = (egui::lerp(initial_height.min(limit)..=target, resize) * scale).round() / scale;
             if ((height - viewport.height()) * scale).abs() >= 0.75 {
                 if let (Some(area), Some(outer)) = (work, root.input(|i| i.viewport().outer_rect))
-                    && let Some(new_top) =
-                        clamped_window_top(outer.top(), height, area.top as f32 / scale, area.bottom as f32 / scale)
+                    && let Some(new_top) = centered_window_top(
+                        (outer.top() * scale).round() as i32,
+                        (viewport.height() * scale).round() as i32,
+                        (height * scale).round() as i32,
+                        area.top,
+                        area.bottom,
+                    )
                 {
                     root.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(outer.left(), new_top)));
+                        .send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                            outer.left(),
+                            new_top as f32 / scale,
+                        )));
                 }
                 root.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(viewport.width(), height)));
@@ -513,10 +562,10 @@ impl App {
         let now = std::time::Instant::now();
         let dt = now.duration_since(self.level_time).as_secs_f32();
         self.level_time = now;
-        if let Some(level) = &st.level {
-            self.level = audio::take_level(level).max(self.level * (-dt / 0.3).exp());
-        } else {
-            self.level = 0.0;
+        let sample = st.level.as_deref().map_or(0.0, audio::take_level);
+        self.meter.update(sample, dt, recording);
+        if recording || self.meter.level > 0.0 {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
         }
         let ready = st.loaded.is_some();
         drop(st);
@@ -553,7 +602,7 @@ impl App {
                 });
             }
         });
-        dictation_feedback(ui, phase, self.level, notice.as_deref());
+        dictation_feedback(ui, phase, self.meter, notice.as_deref());
         ui.horizontal(|ui| {
             let settings_label = t("Pengaturan", "Settings");
             let start = t("Mulai dikte", "Start dictation");
@@ -567,13 +616,18 @@ impl App {
                 _ => (ready, start),
             };
             let fill = mix(ACCENT, ACCENT_HOVER, rec_t);
-            if dictation_button(ui, enabled, Some(fill), button_width, label).clicked() {
+            let lift = if recording { 5.0 * (1.0 - rec_t) } else { 0.0 };
+            if shifted(ui, vec2(0.0, lift), |ui| {
+                dictation_button(ui, enabled, Some(fill), button_width, label)
+            })
+            .clicked()
+            {
                 self.core.send(Cmd::Toggle(Source::Gui));
             }
             if !matches!(phase, Phase::Recording | Phase::Transcribing)
                 && dictation_button(ui, true, None, button_width, settings_label).clicked()
             {
-                self.set_settings_open(true);
+                self.set_settings_open(ui.ctx(), true);
             }
             if matches!(phase, Phase::Recording | Phase::Transcribing)
                 && dictation_button(ui, true, None, button_width, t("Batalkan", "Cancel")).clicked()
@@ -635,6 +689,7 @@ impl App {
         };
         if revision != self.result_revision {
             self.result_revision = revision;
+            self.copy_flash = None;
             self.result_flash = Some(std::time::Instant::now());
         }
         let flash = flash_amount(ui, self.result_flash, 0.6);
@@ -664,11 +719,15 @@ impl App {
                                 .color(MUTED),
                             );
                         } else {
-                            ui.add(
-                                egui::Label::new(RichText::new(&result).size(15.0).color(TEXT))
-                                    .selectable(true)
-                                    .wrap(),
-                            );
+                            let rise = flash_amount(ui, self.result_flash, 0.20);
+                            ui.multiply_opacity(1.0 - rise);
+                            shifted(ui, vec2(0.0, 7.0 * rise), |ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(&result).size(15.0).color(TEXT))
+                                        .selectable(true)
+                                        .wrap(),
+                                )
+                            });
                         }
                     });
             });
@@ -683,6 +742,12 @@ impl App {
             let copy_flash = flash_amount(ui, self.copy_flash, 0.5);
             let response = secondary(ui, !result.is_empty(), t("Salin", "Copy"));
             if copy_flash > 0.0 {
+                let alpha = (copy_flash * 6.0).min(1.0);
+                let center = response.rect.right_top() + vec2(-2.0, 2.0);
+                ui.painter().circle_filled(center, 7.0, SUCCESS.gamma_multiply(alpha));
+                egui::Image::new((self.icons.check.id(), vec2(10.0, 10.0)))
+                    .tint(BG.gamma_multiply(alpha))
+                    .paint_at(ui, egui::Rect::from_center_size(center, vec2(10.0, 10.0)));
                 ui.painter().rect_stroke(
                     response.rect,
                     6.0,
@@ -1076,7 +1141,7 @@ impl App {
                     )
                 });
                 if back.clicked() {
-                    self.set_settings_open(false);
+                    self.set_settings_open(ui.ctx(), false);
                 }
             });
         });
@@ -1095,102 +1160,104 @@ impl App {
                     }
                 },
             );
-            if previous != self.engine && (previous.is_cloud() || self.engine.is_cloud()) {
-                self.form_changed = Some(std::time::Instant::now());
+            if previous != self.engine {
+                self.form_changed = Some((std::time::Instant::now(), ui.ctx().content_rect().height()));
             }
-            let fade = 1.0 - flash_amount(ui, self.form_changed, 0.15);
-            ui.multiply_opacity(0.65 + 0.35 * fade);
-            if self.engine.is_cloud() {
+            let slide = flash_amount(ui, self.form_changed.map(|v| v.0), 0.30);
+            ui.multiply_opacity(1.0 - 0.7 * slide);
+            shifted(ui, vec2(12.0 * slide, 0.0), |ui| {
+                if self.engine.is_cloud() {
+                    if previous != self.engine {
+                        self.config.engine = self.engine;
+                        self.cloud_usage = None;
+                        self.save_config();
+                        self.activate_cloud();
+                    }
+                    if self.engine == Engine::DeepSeekAsr {
+                        self.deepseek_settings(ui);
+                    } else {
+                        self.cloud_settings(ui);
+                    }
+                    return;
+                }
+                if response.clicked() || previous != self.engine {
+                    self.refresh_models();
+                }
                 if previous != self.engine {
                     self.config.engine = self.engine;
-                    self.cloud_usage = None;
-                    self.save_config();
-                    self.activate_cloud();
-                }
-                if self.engine == Engine::DeepSeekAsr {
-                    self.deepseek_settings(ui);
-                } else {
-                    self.cloud_settings(ui);
-                }
-                return;
-            }
-            if response.clicked() || previous != self.engine {
-                self.refresh_models();
-            }
-            if previous != self.engine {
-                self.config.engine = self.engine;
-                self.save_config();
-                self.core.send(Cmd::Load {
-                    engine: self.engine,
-                    asr: self.selected_asr().unwrap_or_default(),
-                    vad: self.vad.clone().unwrap_or_default(),
-                });
-            }
-            let engine = self.engine;
-            let (label, pick) = if engine.is_qwen() {
-                (t("Folder model", "Model folder"), Pick::Folder)
-            } else {
-                (t("File model ASR", "ASR model file"), Pick::GgmlFile)
-            };
-            let (path, valid) = self.asr_path_mut(engine);
-            model_field(ui, label, pick, engine.default_name(), path, valid, english);
-            model_field(
-                ui,
-                "VAD (Silero)",
-                Pick::GgmlFile,
-                &format!(r"{}\{}", config::VAD_DIR, config::VAD_FILE),
-                &mut self.vad,
-                &mut self.model_valid[3],
-                english,
-            );
-            let selected = self.selected_asr();
-            let same = loaded.as_ref().is_some_and(|(e, a, v)| {
-                *e == self.engine && Some(a) == selected.as_ref() && Some(v) == self.vad.as_ref()
-            });
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                let button_width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
-                let label = if same {
-                    t("Muat ulang", "Reload")
-                } else {
-                    t("Muat model", "Load model")
-                };
-                if action_button(ui, selected.is_some() && self.vad.is_some(), !same, button_width, label).clicked()
-                    && let (Some(asr), Some(vad)) = (selected.clone(), self.vad.clone())
-                {
-                    self.refresh_models();
-                    self.config.engine = self.engine;
-                    match self.engine {
-                        Engine::Whisper => self.config.asr_model = Some(asr.clone()),
-                        Engine::Qwen3Asr => self.config.qwen_model = Some(asr.clone()),
-                        Engine::Qwen3Asr17 => self.config.qwen17_model = Some(asr.clone()),
-                        Engine::GoogleChirp3 | Engine::DeepSeekAsr => unreachable!(),
-                    }
-                    self.config.vad_model = Some(vad.clone());
                     self.save_config();
                     self.core.send(Cmd::Load {
                         engine: self.engine,
-                        asr,
-                        vad,
+                        asr: self.selected_asr().unwrap_or_default(),
+                        vad: self.vad.clone().unwrap_or_default(),
                     });
                 }
-                if action_button(ui, true, false, button_width, t("Kosakata", "Vocabulary")).clicked() {
-                    self.vocabulary_draft = Some(self.config.vocabulary.as_str().to_owned());
+                let engine = self.engine;
+                let (label, pick) = if engine.is_qwen() {
+                    (t("Folder model", "Model folder"), Pick::Folder)
+                } else {
+                    (t("File model ASR", "ASR model file"), Pick::GgmlFile)
+                };
+                let (path, valid) = self.asr_path_mut(engine);
+                model_field(ui, label, pick, engine.default_name(), path, valid, english);
+                model_field(
+                    ui,
+                    "VAD (Silero)",
+                    Pick::GgmlFile,
+                    &format!(r"{}\{}", config::VAD_DIR, config::VAD_FILE),
+                    &mut self.vad,
+                    &mut self.model_valid[3],
+                    english,
+                );
+                let selected = self.selected_asr();
+                let same = loaded.as_ref().is_some_and(|(e, a, v)| {
+                    *e == self.engine && Some(a) == selected.as_ref() && Some(v) == self.vad.as_ref()
+                });
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    let button_width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+                    let label = if same {
+                        t("Muat ulang", "Reload")
+                    } else {
+                        t("Muat model", "Load model")
+                    };
+                    if action_button(ui, selected.is_some() && self.vad.is_some(), !same, button_width, label).clicked()
+                        && let (Some(asr), Some(vad)) = (selected.clone(), self.vad.clone())
+                    {
+                        self.refresh_models();
+                        self.config.engine = self.engine;
+                        match self.engine {
+                            Engine::Whisper => self.config.asr_model = Some(asr.clone()),
+                            Engine::Qwen3Asr => self.config.qwen_model = Some(asr.clone()),
+                            Engine::Qwen3Asr17 => self.config.qwen17_model = Some(asr.clone()),
+                            Engine::GoogleChirp3 | Engine::DeepSeekAsr => unreachable!(),
+                        }
+                        self.config.vad_model = Some(vad.clone());
+                        self.save_config();
+                        self.core.send(Cmd::Load {
+                            engine: self.engine,
+                            asr,
+                            vad,
+                        });
+                    }
+                    if action_button(ui, true, false, button_width, t("Kosakata", "Vocabulary")).clicked() {
+                        self.vocabulary_draft = Some(self.config.vocabulary.as_str().to_owned());
+                    }
+                });
+                if phase == Phase::Loading {
+                    ui.label(RichText::new(t("Memuat…", "Loading…")).small().color(SECONDARY));
+                } else if let (true, Some(t)) = (same, load_time) {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {:.1} s",
+                            if english { "Loaded in" } else { "Dimuat" },
+                            t.as_secs_f32()
+                        ))
+                        .small()
+                        .color(SECONDARY),
+                    );
                 }
             });
-            if phase == Phase::Loading {
-                ui.label(RichText::new(t("Memuat…", "Loading…")).small().color(SECONDARY));
-            } else if let (true, Some(t)) = (same, load_time) {
-                ui.label(
-                    RichText::new(format!(
-                        "{} {:.1} s",
-                        if english { "Loaded in" } else { "Dimuat" },
-                        t.as_secs_f32()
-                    ))
-                    .small()
-                    .color(SECONDARY),
-                );
-            }
         });
         if !diagnostics.is_empty() {
             interactive(ui, |ui| {
@@ -1462,11 +1529,11 @@ impl App {
 
     fn main_row(&mut self, ui: &mut Ui) {
         let phase = self.core.status().phase;
-        let expand = animate_bool_ease(
-            ui.ctx(),
+        let expand = ui.ctx().animate_bool_with_time_and_easing(
             egui::Id::unique("dictation-expand"),
             dictation_expanded(phase),
             CARD_ANIM,
+            spring_progress,
         );
         let total_width = ui.available_width();
         let gap = ui.spacing().item_spacing.x;
@@ -1584,11 +1651,11 @@ struct MainRowLayout {
 }
 
 fn main_row_layout(total_width: f32, gap: f32, expand: f32) -> MainRowLayout {
-    let expand = expand.clamp(0.0, 1.0);
+    let expand = expand.clamp(-0.025, 1.025);
     let col_width = ((total_width - gap) / 2.0).max(0.0);
-    let dict_width = egui::lerp(col_width..=total_width, expand);
+    let dict_width = egui::lerp(col_width..=total_width, expand.clamp(0.0, 1.0)) - (expand - 1.0).max(0.0) * 90.0;
     let button_width = ((col_width - 36.0 - gap) / 2.0).max(0.0);
-    let right_x_offset = dict_width + gap;
+    let right_x_offset = dict_width + gap + expand.min(0.0) * 90.0;
     let result_alpha = (1.0 - expand * 1.35).clamp(0.0, 1.0);
     MainRowLayout {
         col_width,
@@ -1618,10 +1685,17 @@ fn settings_checkbox(ui: &mut Ui, check: &egui::TextureHandle, checked: &mut boo
         );
         let checked_t = animate_bool_ease(ui.ctx(), response.id.with("checked"), *checked, STATE_ANIM);
 
+        let pulse = ui.ctx().animate_bool_with_time_and_easing(
+            response.id.with("check-spring"),
+            *checked,
+            0.19,
+            spring_progress,
+        );
         let rect = egui::Rect::from_center_size(
             egui::pos2(response.rect.left() + 8.0, response.rect.center().y),
             vec2(16.0, 16.0),
-        );
+        )
+        .expand(4.0 * pulse * (1.0 - pulse));
         let fill = mix(
             mix(INPUT, RAISED, 0.45 * hover),
             ACCENT_TINT.gamma_multiply(1.0 + 0.5 * hover),
@@ -1640,22 +1714,67 @@ fn settings_checkbox(ui: &mut Ui, check: &egui::TextureHandle, checked: &mut boo
             egui::StrokeKind::Inside,
         );
         if checked_t > 0.0 {
-            let size = egui::lerp(8.0..=12.0, checked_t);
+            let size = 12.0;
+            let reveal = egui::Rect::from_min_size(rect.center() - vec2(6.0, 6.0), vec2(size * checked_t, size));
+            let clip = ui.clip_rect();
+            ui.set_clip_rect(clip.intersect(reveal));
             egui::Image::new((check.id(), vec2(size, size)))
                 .tint(ACCENT_HOVER.gamma_multiply(checked_t))
                 .paint_at(ui, egui::Rect::from_center_size(rect.center(), vec2(size, size)));
+            ui.set_clip_rect(clip);
         }
         response
     })
     .inner
 }
 
-fn clamped_window_top(top: f32, height: f32, work_top: f32, work_bottom: f32) -> Option<f32> {
-    if top + height > work_bottom {
-        Some((work_bottom - height).max(work_top))
-    } else {
-        None
+const VIEW_EXIT: f32 = 0.06;
+const VIEW_DURATION: f32 = 0.38;
+
+fn view_motion(elapsed: f32) -> (f32, f32, f32) {
+    if elapsed < VIEW_EXIT {
+        let t = elapsed / VIEW_EXIT;
+        return (-12.0 * t * t, 1.0 - t, 0.0);
     }
+    if elapsed >= VIEW_DURATION {
+        return (0.0, 1.0, 1.0);
+    }
+    let t = (elapsed - VIEW_EXIT) / (VIEW_DURATION - VIEW_EXIT);
+    let spring = 1.0 - spring_progress(t);
+    let resize = egui::emath::easing::cubic_in_out((t / 0.9).min(1.0));
+    (32.0 * spring, (t * 3.0).min(1.0), resize)
+}
+
+#[test]
+fn cards_overshoot_once_while_window_grows_monotonically() {
+    let mut previous = 0.0;
+    let mut minimum = 0.0_f32;
+    for ms in 60..=380 {
+        let (offset, _, resize) = view_motion(ms as f32 / 1000.0);
+        assert!((previous..=1.0).contains(&resize));
+        previous = resize;
+        minimum = minimum.min(offset);
+        if minimum < 0.0 {
+            assert!(offset <= 0.0);
+        }
+    }
+    assert!((-0.96..=-0.64).contains(&minimum));
+    assert_eq!(view_motion(VIEW_DURATION), (0.0, 1.0, 1.0));
+}
+
+fn centered_window_top(top: i32, old_height: i32, height: i32, work_top: i32, work_bottom: i32) -> Option<i32> {
+    let centered = top + old_height / 2 - height / 2;
+    let new_top = centered.clamp(work_top, work_bottom - height);
+    (new_top != top).then_some(new_top)
+}
+
+#[test]
+fn resize_preserves_center_within_work_area() {
+    assert_eq!(centered_window_top(300, 338, 739, 0, 1040), Some(100));
+    assert_eq!(centered_window_top(100, 739, 338, 0, 1040), Some(300));
+    assert_eq!(centered_window_top(50, 338, 738, 0, 1040), Some(0));
+    assert_eq!(centered_window_top(600, 338, 738, 0, 1040), Some(302));
+    assert_eq!(centered_window_top(-1040, 338, 1040, -1040, 0), None);
 }
 
 fn drag_header(ui: &mut Ui) {
@@ -1751,7 +1870,39 @@ fn dictation_notice(phase: Phase, error: &str, note: &str, english: bool) -> Opt
     Some(message(text, english))
 }
 
-fn dictation_feedback(ui: &mut Ui, phase: Phase, level: f32, notice: Option<&str>) {
+#[derive(Clone, Copy, Default)]
+struct Meter {
+    level: f32,
+    peak: f32,
+    hold: f32,
+}
+
+impl Meter {
+    fn update(&mut self, sample: f32, dt: f32, recording: bool) {
+        let target = if recording { meter_fraction(sample) } else { 0.0 };
+        let tau = if target > self.level {
+            0.03
+        } else if recording {
+            0.25
+        } else {
+            0.06
+        };
+        self.level += (target - self.level) * (1.0 - (-dt / tau).exp());
+        if self.level < 0.001 {
+            self.level = 0.0;
+        }
+        if self.level >= self.peak {
+            self.peak = self.level;
+            self.hold = 0.12;
+        } else if self.hold > 0.0 && recording {
+            self.hold -= dt;
+        } else {
+            self.peak = (self.peak - dt * 1.8).max(self.level);
+        }
+    }
+}
+
+fn dictation_feedback(ui: &mut Ui, phase: Phase, meter: Meter, notice: Option<&str>) {
     let (slot, response) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), egui::Sense::hover());
     if let Some(text) = notice {
         let mut job =
@@ -1769,7 +1920,7 @@ fn dictation_feedback(ui: &mut Ui, phase: Phase, level: f32, notice: Option<&str
     }
     let rect = egui::Rect::from_center_size(slot.center(), vec2(slot.width(), 4.0));
     let busy = matches!(phase, Phase::Loading | Phase::Starting | Phase::Transcribing);
-    let fraction = meter_fraction(level);
+    let fraction = meter.level;
     response.widget_info(|| {
         let mut info = egui::WidgetInfo::new(egui::Role::Meter);
         info.label = Some("Level audio".into());
@@ -1777,19 +1928,31 @@ fn dictation_feedback(ui: &mut Ui, phase: Phase, level: f32, notice: Option<&str
         info
     });
     ui.painter().rect_filled(rect, 3.0, BORDER);
-    let fill = if busy {
-        let offset = ((ui.input(|i| i.time) as f32 * 2.0).sin() + 1.0) * 0.4;
-        egui::Rect::from_min_size(
-            rect.min + vec2(rect.width() * offset, 0.0),
-            vec2(rect.width() * 0.2, rect.height()),
-        )
-    } else {
-        egui::Rect::from_min_size(rect.min, vec2(rect.width() * fraction, rect.height()))
-    };
-    if busy || (phase == Phase::Recording && fraction > 0.0) {
-        ui.painter().rect_filled(fill, 3.0, ACCENT);
+    let active = animate_bool_ease(
+        ui.ctx(),
+        response.id.with("meter-active"),
+        phase == Phase::Recording,
+        0.18,
+    );
+    if fraction > 0.0 || active > 0.0 {
+        let fill = egui::Rect::from_center_size(rect.center(), vec2(rect.width() * fraction * active, rect.height()));
+        ui.painter().rect_filled(fill, 3.0, ACCENT.gamma_multiply(active));
+        for sign in [-1.0, 1.0] {
+            let pos = rect.center() + vec2(sign * rect.width() * meter.peak * active * 0.5, 0.0);
+            ui.painter().rect_filled(
+                egui::Rect::from_center_size(pos, vec2(2.0, 6.0)),
+                1.0,
+                ACCENT_HOVER.gamma_multiply(active * (meter.peak * 10.0).min(1.0)),
+            );
+        }
     }
     if busy {
+        let offset = ((ui.input(|i| i.time) as f32 * 2.0).sin() + 1.0) * 0.4;
+        let fill = egui::Rect::from_min_size(
+            rect.min + vec2(rect.width() * offset, 0.0),
+            vec2(rect.width() * 0.2, rect.height()),
+        );
+        ui.painter().rect_filled(fill, 3.0, ACCENT.gamma_multiply(1.0 - active));
         ui.ctx().request_repaint();
     }
 }
@@ -1897,16 +2060,16 @@ impl eframe::App for App {
                 self.startup = windows::StartupWindow::new(hwnd, ctx.cumulative_frame_nr());
             }
             self.start_in_tray = false;
+            self.trim_at = None;
             windows::show_window(hwnd);
         }
         if self.startup.as_ref().is_some_and(|startup| startup.ready(ctx)) {
             if self.start_in_tray && self.tray.is_some() {
                 self.settings_open = false;
+                self.view_changed = None;
                 self.vocabulary_draft = None;
                 windows::hide_window(self.window.hwnd.load(Ordering::SeqCst));
-                if !self.core.status().phase.busy() {
-                    windows::trim_idle_memory();
-                }
+                self.trim_at = Some(std::time::Instant::now());
             }
             self.start_in_tray = false;
             self.startup = None;
@@ -1918,14 +2081,23 @@ impl eframe::App for App {
         if ctx.input(|i| i.viewport().close_requested()) && self.config.close_to_tray && self.tray.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.settings_open = false;
+            self.view_changed = None;
             self.vocabulary_draft = None;
             windows::hide_window(self.window.hwnd.load(Ordering::SeqCst));
-            if !self.core.status().phase.busy() {
-                windows::trim_idle_memory();
-            }
+            self.trim_at = Some(std::time::Instant::now());
         }
         if self.core.status().phase.busy() {
+            if self.trim_at.is_some() {
+                self.trim_at = Some(std::time::Instant::now() + Duration::from_millis(500));
+            }
             ctx.request_repaint_after(Duration::from_millis(50));
+        } else if let Some(at) = self.trim_at {
+            if let Some(delay) = at.checked_duration_since(std::time::Instant::now()) {
+                ctx.request_repaint_after(delay);
+            } else {
+                self.trim_at = None;
+                windows::trim_idle_memory();
+            }
         }
     }
 
@@ -2241,6 +2413,20 @@ mod dictation_feedback_tests;
 #[cfg(test)]
 mod meter_tests {
     use super::meter_fraction;
+
+    #[test]
+    fn meter_attack_hold_and_release() {
+        let mut meter = super::Meter::default();
+        meter.update(1.0, 0.03, true);
+        assert!((0.63..0.64).contains(&meter.level));
+        let peak = meter.peak;
+        meter.update(0.0, 0.10, true);
+        assert_eq!(meter.peak, peak);
+        assert!(meter.level < peak);
+        meter.update(0.0, 0.5, false);
+        assert_eq!(meter.level, 0.0);
+        assert_eq!(meter.peak, 0.0);
+    }
 
     #[test]
     fn speech_meter_range() {

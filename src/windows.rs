@@ -360,6 +360,55 @@ pub fn hide_window(hwnd: isize) {
     }
 }
 
+#[cfg(any(feature = "cuda", feature = "qwen-cuda"))]
+fn cuda_dll(name: &'static str) -> Result<std::path::PathBuf, &'static str> {
+    let exe = std::env::current_exe().map_err(|_| name)?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::iter::once(exe.with_file_name(name))
+        .chain(
+            std::env::split_paths(&path)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(name)),
+        )
+        .find(|p| p.is_file())
+        .ok_or(name)
+}
+
+#[cfg(any(feature = "cuda", feature = "qwen-cuda"))]
+const BLAS_DLLS: [&str; 2] = ["cublasLt64_13.dll", "cublas64_13.dll"];
+
+#[cfg(feature = "cuda")]
+pub fn check_blas_files() -> Result<(), &'static str> {
+    for name in BLAS_DLLS {
+        cuda_dll(name)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "cuda", feature = "qwen-cuda"))]
+pub fn cuda_runtime(qwen: bool) -> Result<(), &'static str> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+
+    fn load(name: &'static str) -> Result<(), &'static str> {
+        let file: Vec<u16> = cuda_dll(name)?.as_os_str().encode_wide().chain([0]).collect();
+        let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+        let module = unsafe { LoadLibraryExW(file.as_ptr(), std::ptr::null_mut(), flags) };
+        if module.is_null() { Err(name) } else { Ok(()) }
+    }
+
+    static BLAS: OnceLock<Result<(), &str>> = OnceLock::new();
+    static RAND: OnceLock<Result<(), &str>> = OnceLock::new();
+    (*BLAS.get_or_init(|| BLAS_DLLS.into_iter().try_for_each(load)))?;
+    if qwen {
+        (*RAND.get_or_init(|| load("curand64_10.dll")))?;
+    }
+    Ok(())
+}
+
 pub fn trim_idle_memory() {
     unsafe {
         windows_sys::Win32::System::ProcessStatus::EmptyWorkingSet(

@@ -11,13 +11,7 @@ use crate::util::{download_verified, extract_zip, http_client};
 
 pub const CUDA_RELEASE: &str = "13.2.2";
 
-pub const CUDA_RUNTIME_DLLS: &[&str] = &[
-    "cublas64_13.dll",
-    "cublasLt64_13.dll",
-    "nvrtc64_130_0.dll",
-    "nvrtc-builtins64_132.dll",
-    "curand64_10.dll",
-];
+pub const CUDA_RUNTIME_DLLS: &[&str] = &["cublas64_13.dll", "cublasLt64_13.dll", "curand64_10.dll"];
 
 const CUDA_COMPONENTS: &[&str] = &[
     "cuda_nvcc",

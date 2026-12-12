@@ -98,7 +98,15 @@ fn error_text_stays_inside_the_original_meter_space() {
                                 ui.allocate_exact_size(vec2(width, 4.0), egui::Sense::hover());
                                 ui.add_space(18.0);
                             } else {
-                                dictation_feedback(ui, phase, 0.5, notice);
+                                dictation_feedback(
+                                    ui,
+                                    phase,
+                                    super::Meter {
+                                        level: 0.5,
+                                        ..Default::default()
+                                    },
+                                    notice,
+                                );
                             }
                             geometry[2] = dictation_button(ui, true, Some(ACCENT), 120.0, "Mulai dikte").rect;
                         })

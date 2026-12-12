@@ -590,9 +590,29 @@ fn load_checkpoint(path: &Path, device: &Device) -> anyhow::Result<HashMap<Strin
         use std::os::windows::fs::OpenOptionsExt;
         let file = std::fs::OpenOptions::new().read(true).share_mode(1).open(path)?;
         let mapping = unsafe { memmap2::Mmap::map(&file)? };
-        let weights = candle_core::safetensors::load_buffer(&mapping, device);
-        device.synchronize()?;
-        Ok(weights?)
+        let checkpoint = candle_core::safetensors::SliceSafetensors::new(&mapping)?;
+        let mut tensors = checkpoint.tensors();
+        tensors.sort_unstable_by_key(|(_, view)| view.data().as_ptr());
+        let mut weights = HashMap::with_capacity(tensors.len());
+        let offset = |view: &[u8]| view.as_ptr() as usize - mapping.as_ptr() as usize;
+        let mut pending = tensors.into_iter().peekable();
+        while let Some((_, first)) = pending.peek() {
+            let start = offset(first.data());
+            let len = (mapping.len() - start).min((64 * 1024 * 1024).max(first.data().len()));
+            let window = unsafe { memmap2::MmapOptions::new().offset(start as u64).len(len).map(&file)? };
+            let loaded = std::iter::from_fn(|| {
+                pending.next_if(|(_, view)| offset(view.data()) + view.data().len() <= start + len)
+            }).try_for_each(|(name, view)| -> candle_core::Result<()> {
+                let pos = offset(view.data()) - start;
+                let data = &window[pos..pos + view.data().len()];
+                let tensor = Tensor::from_raw_buffer(data, view.dtype().try_into()?, view.shape(), device)?;
+                weights.insert(name, tensor);
+                Ok(())
+            });
+            device.synchronize()?;
+            loaded?;
+        }
+        Ok(weights)
     }
     #[cfg(not(windows))]
     candle_core::safetensors::load(path, device).map_err(Into::into)

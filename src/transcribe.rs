@@ -145,6 +145,8 @@ enum Asr {
 struct WhisperAsr {
     state: WhisperState,
     ctx: WhisperContext,
+    #[cfg(feature = "cuda")]
+    use_gpu: bool,
 }
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -274,7 +276,16 @@ fn load(engine: Engine, asr: &Path, vad: &Path, threads: i32) -> Result<(Models,
         .map_err(|e| format!("Model VAD gagal dimuat ({e}). Gunakan model Silero GGML untuk whisper.cpp."))?;
     let (asr, backend) = match engine {
         Engine::GoogleChirp3 | Engine::DeepSeekAsr => unreachable!(),
-        Engine::Whisper => (Asr::Whisper(load_whisper(asr)?), None),
+        Engine::Whisper => {
+            #[cfg(feature = "cuda")]
+            let runtime = crate::windows::check_blas_files();
+            #[cfg(not(feature = "cuda"))]
+            let runtime: Result<(), &str> = Err("build tanpa CUDA");
+            (
+                Asr::Whisper(load_whisper(asr, runtime.is_ok())?),
+                runtime.err().map(|reason| format!("CPU, {reason}")),
+            )
+        }
         Engine::Qwen3Asr | Engine::Qwen3Asr17 => {
             let (model, backend) = load_qwen(asr)?;
             (Asr::Qwen(Box::new(model)), Some(backend))
@@ -283,18 +294,23 @@ fn load(engine: Engine, asr: &Path, vad: &Path, threads: i32) -> Result<(Models,
     Ok((Models { asr, vad }, backend))
 }
 
-fn load_whisper(asr: &Path) -> Result<WhisperAsr, String> {
+fn load_whisper(asr: &Path, use_gpu: bool) -> Result<WhisperAsr, String> {
     if !asr.is_file() {
         return Err(format!("File model ASR tidak ditemukan: {}", asr.display()));
     }
     let mut params = WhisperContextParameters::default();
-    params.use_gpu(cfg!(feature = "cuda"));
+    params.use_gpu(use_gpu);
     let ctx = WhisperContext::new_with_params(path_str(asr)?, params)
         .map_err(|e| format!("Model ASR gagal dimuat ({e}). Pastikan file GGML whisper.cpp yang benar."))?;
     let state = ctx
         .create_state()
         .map_err(|e| format!("State ASR gagal dibuat ({e}); memori GPU/RAM mungkin tidak cukup."))?;
-    Ok(WhisperAsr { state, ctx })
+    Ok(WhisperAsr {
+        state,
+        ctx,
+        #[cfg(feature = "cuda")]
+        use_gpu,
+    })
 }
 
 fn load_qwen(dir: &Path) -> Result<(qwen3_asr::AsrInference, String), String> {
@@ -324,6 +340,7 @@ fn load_qwen(dir: &Path) -> Result<(qwen3_asr::AsrInference, String), String> {
 
 #[cfg(feature = "qwen-cuda")]
 fn load_qwen_cuda(dir: &Path) -> Result<qwen3_asr::AsrInference, String> {
+    crate::windows::cuda_runtime(true)?;
     let device = candle_core::Device::new_cuda(0).map_err(|e| e.to_string())?;
     let model = qwen3_asr::AsrInference::load(dir, device).map_err(|e| format!("{e:#}"))?;
     let warmup = qwen3_asr::TranscribeOptions::default().with_max_new_tokens(1);
@@ -407,6 +424,10 @@ fn run_whisper(
     threads: i32,
     cancelled: &Arc<AtomicU64>,
 ) -> Result<String, String> {
+    #[cfg(feature = "cuda")]
+    if w.use_gpu {
+        crate::windows::cuda_runtime(false).map_err(|dll| format!("{dll} gagal dimuat. Muat ulang model."))?;
+    }
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     let tokens;
     if !vocabulary.is_empty() {
@@ -644,6 +665,34 @@ mod tests {
         run_fixture(Engine::Qwen3Asr17);
     }
 
+    #[cfg(all(feature = "cuda", feature = "qwen-cuda"))]
+    #[test]
+    #[ignore = "requires an isolated test executable with CUDA runtime DLLs missing"]
+    fn missing_cuda_runtime_still_transcribes() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let models = root.join("models");
+        let vad = models.join(crate::config::VAD_DIR).join(crate::config::VAD_FILE);
+        let samples = fixture_samples(root, "id_id_0000.wav");
+        install_log_capture();
+        assert!(crate::windows::cuda_runtime(true).is_err());
+        for engine in [Engine::Whisper, Engine::Qwen3Asr] {
+            let (mut model, backend) = load(engine, &models.join(engine.default_name()), &vad, 6).unwrap();
+            if crate::windows::cuda_runtime(engine.is_qwen()).is_err() {
+                assert!(backend.as_deref().is_some_and(|b| b.starts_with("CPU")));
+            }
+            let (result, _) = transcribe(
+                &mut model,
+                1,
+                &samples,
+                (Language::Indonesian, ""),
+                6,
+                &Arc::new(AtomicU64::new(0)),
+                Timing::default(),
+            );
+            assert!(matches!(result, Outcome::Text(_)));
+        }
+    }
+
     fn fixture_samples(root: &Path, name: &str) -> Vec<f32> {
         let bytes = std::fs::read(root.join("fixtures/fleurs-id").join(name)).unwrap();
         bytes[44..]
@@ -810,6 +859,21 @@ mod tests {
         worker
             .send(Job::Transcribe {
                 session: 101,
+                samples: long.clone(),
+                language: Language::Indonesian,
+                vocabulary: String::new(),
+            })
+            .unwrap();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(120)).expect("worker deadline"),
+            Event::Finished {
+                outcome: Outcome::Text(_),
+                ..
+            }
+        ));
+        worker
+            .send(Job::Transcribe {
+                session: 102,
                 samples: long,
                 language: Language::Indonesian,
                 vocabulary: String::new(),
@@ -817,7 +881,7 @@ mod tests {
             .unwrap();
         thread::sleep(Duration::from_millis(100));
         let cancelled_at = Instant::now();
-        worker.cancel(101);
+        worker.cancel(102);
         let Event::Finished { outcome, .. } = rx.recv_timeout(Duration::from_secs(120)).expect("worker deadline")
         else {
             panic!()
@@ -831,7 +895,7 @@ mod tests {
         noise[16_000..16_480].iter_mut().for_each(|s| *s = 0.6);
         worker
             .send(Job::Transcribe {
-                session: 102,
+                session: 103,
                 samples: noise,
                 language: Language::Indonesian,
                 vocabulary: String::new(),
