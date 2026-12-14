@@ -1619,6 +1619,7 @@ dependencies = [
  "raw-window-handle",
  "reqwest",
  "rfd",
+ "ring",
  "rtrb",
  "rubato 5.0.1",
  "serde",

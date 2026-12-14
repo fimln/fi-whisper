@@ -681,6 +681,7 @@ impl Controller {
                 st.error.clear();
                 st.note.clear();
             }
+            transcribe::Event::MissingModel => self.st().phase = Phase::MissingModel,
             transcribe::Event::LoadFailed(e) => {
                 let mut st = self.st();
                 st.phase = Phase::Error;

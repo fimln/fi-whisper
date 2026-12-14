@@ -59,6 +59,7 @@ pub struct Timing {
 }
 
 pub enum Event {
+    MissingModel,
     Loaded {
         engine: Engine,
         asr: PathBuf,
@@ -182,6 +183,13 @@ fn run(rx: mpsc::Receiver<Job>, cancelled: Arc<AtomicU64>, events: &impl Fn(Even
                         diagnostics: vec![],
                         took: started.elapsed(),
                     });
+                    continue;
+                }
+                if asr.as_os_str().is_empty() || vad.as_os_str().is_empty() {
+                    if had_models {
+                        reset_cuda_device();
+                    }
+                    events(Event::MissingModel);
                     continue;
                 }
                 install_log_capture();
@@ -748,7 +756,7 @@ mod tests {
                 }
             }
             Event::LoadFailed(e) => panic!("{e}"),
-            Event::Finished { .. } | Event::Crashed(_) => unreachable!(),
+            Event::MissingModel | Event::Finished { .. } | Event::Crashed(_) => unreachable!(),
         }
         let silence = vec![0.0; 16_000 * 3];
         worker
@@ -919,6 +927,17 @@ mod tests {
                 engine: Engine::GoogleChirp3,
                 ..
             }
+        ));
+        worker
+            .send(Job::Load {
+                engine,
+                asr: PathBuf::new(),
+                vad: PathBuf::new(),
+            })
+            .unwrap();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(10)),
+            Ok(Event::MissingModel)
         ));
         #[cfg(feature = "cuda")]
         unsafe {

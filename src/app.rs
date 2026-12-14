@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use crate::config::{Config, Engine, Language};
 use crate::controller::{Cmd, Handle, Phase, Source};
+use crate::download::{Job, Plan, Stage};
 use crate::theme::*;
 use crate::{audio, cloud, config, controller, focus, theme, windows};
 
@@ -63,6 +64,8 @@ struct App {
     qwen17: Option<PathBuf>,
     vad: Option<PathBuf>,
     model_valid: [bool; 4],
+    download: Option<Job>,
+    saved_bytes: u64,
     mics: Vec<audio::Mic>,
     default_mic: Option<String>,
     mic_error: String,
@@ -183,6 +186,8 @@ impl App {
             vocabulary_draft: None,
             shortcut_input: config.shortcut.clone(),
             model_valid: [false; 4],
+            download: None,
+            saved_bytes: 0,
             config,
             config_path,
             config_error,
@@ -218,6 +223,7 @@ impl App {
         app.refresh_mics();
         if !app.engine.is_cloud() {
             app.refresh_models();
+            app.settings_open = !app.model_valid[app.engine as usize] || !app.model_valid[3];
         }
         app.push_settings();
         app.configure_focus(&cc.egui_ctx);
@@ -227,7 +233,9 @@ impl App {
         }
         if app.engine.is_cloud() {
             app.activate_cloud();
-        } else if let (Some(asr), Some(vad)) = (app.selected_asr(), app.vad.clone()) {
+        } else if !app.settings_open
+            && let (Some(asr), Some(vad)) = (app.selected_asr(), app.vad.clone())
+        {
             app.core.send(Cmd::Load {
                 engine: app.engine,
                 asr,
@@ -283,6 +291,15 @@ impl App {
                 .is_some_and(|p| config::validate_qwen_dir(p).is_ok()),
             self.vad.as_deref().is_some_and(Path::is_file),
         ];
+        self.saved_bytes = self.plan().saved();
+    }
+
+    fn plan(&self) -> Plan {
+        Plan {
+            engine: self.engine,
+            asr: !self.model_valid[self.engine as usize],
+            vad: !self.model_valid[3],
+        }
     }
 
     fn save_config(&mut self) {
@@ -1123,6 +1140,156 @@ impl App {
         }
     }
 
+    fn load_selected(&mut self, asr: PathBuf, vad: PathBuf) {
+        self.config.engine = self.engine;
+        match self.engine {
+            Engine::Whisper => self.config.asr_model = Some(asr.clone()),
+            Engine::Qwen3Asr => self.config.qwen_model = Some(asr.clone()),
+            Engine::Qwen3Asr17 => self.config.qwen17_model = Some(asr.clone()),
+            Engine::GoogleChirp3 | Engine::DeepSeekAsr => unreachable!(),
+        }
+        self.config.vad_model = Some(vad.clone());
+        self.save_config();
+        self.core.send(Cmd::Load {
+            engine: self.engine,
+            asr,
+            vad,
+        });
+    }
+
+    fn downloading(&self) -> bool {
+        self.download
+            .as_ref()
+            .is_some_and(|j| !matches!(j.progress.borrow().stage, Stage::Paused | Stage::Failed(..)))
+    }
+
+    fn poll_download(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.download else { return };
+        let stage = job.progress.borrow().stage;
+        match stage {
+            Stage::Ready => {
+                let plan = job.plan;
+                self.download = None;
+                if plan.asr {
+                    *self.asr_path_mut(plan.engine).0 = None;
+                }
+                if plan.vad {
+                    self.vad = None;
+                }
+                self.refresh_models();
+                if self.engine == plan.engine
+                    && self.plan().total() == 0
+                    && let (Some(asr), Some(vad)) = (self.selected_asr(), self.vad.clone())
+                {
+                    self.load_selected(asr, vad);
+                }
+            }
+            Stage::Paused | Stage::Failed(..) => {}
+            _ => ctx.request_repaint_after(Duration::from_millis(120)),
+        }
+    }
+
+    fn download_controls(&mut self, ui: &mut Ui, english: bool) {
+        let t = |id, en| if english { en } else { id };
+        let plan = self.plan();
+        let total = plan.total();
+        let progress = self.download.as_ref().map(|j| *j.progress.borrow());
+        let bytes = progress.map_or(self.saved_bytes, |p| p.bytes);
+        let stage = progress.map(|p| p.stage);
+        let active = !matches!(stage, None | Some(Stage::Failed(..) | Stage::Paused));
+        let status = match stage {
+            Some(Stage::Checking | Stage::Ready) => t("Memeriksa SHA-256…", "Checking SHA-256…").into(),
+            Some(Stage::Receiving) => t("Mengunduh", "Downloading").into(),
+            Some(Stage::Connecting) => t("Menghubungkan…", "Connecting…").into(),
+            Some(Stage::Waiting(s)) => {
+                if english {
+                    format!("Retry in {s}s")
+                } else {
+                    format!("Coba lagi dalam {s} dtk")
+                }
+            }
+            Some(Stage::Failed(id, en)) => t(id, en).into(),
+            _ if bytes > 0 => t("Dijeda", "Paused").into(),
+            _ => "Hugging Face".to_owned(),
+        };
+        let size = |n: u64| {
+            if n >= 1_000_000_000 {
+                format!("{:.2} GB", n as f64 / 1e9)
+            } else if n >= 1_000_000 {
+                format!("{:.1} MB", n as f64 / 1e6)
+            } else {
+                format!("{} KB", n / 1000)
+            }
+        };
+        let frac = bytes as f32 / total as f32;
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+            let label = if active {
+                t("Jeda", "Pause")
+            } else if bytes > 0 {
+                t("Lanjutkan", "Resume")
+            } else {
+                t("Unduh", "Download")
+            };
+            if action_button(ui, true, true, w, label).clicked() {
+                if active {
+                    if let Some(stop) = self.download.as_mut().and_then(|j| j.stop.take()) {
+                        let _ = stop.send(());
+                    }
+                } else {
+                    self.download = Some(plan.start(ui.ctx().clone()));
+                    ui.ctx().request_repaint();
+                }
+            }
+            if action_button(ui, true, false, w, t("Kosakata", "Vocabulary")).clicked() {
+                self.vocabulary_draft = Some(self.config.vocabulary.as_str().to_owned());
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(status)
+                    .size(12.0)
+                    .color(if matches!(stage, Some(Stage::Failed(..))) {
+                        WARN
+                    } else {
+                        SECONDARY
+                    }),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let info = if matches!(stage, Some(Stage::Failed(..))) {
+                    String::new()
+                } else if bytes == 0 {
+                    size(total)
+                } else {
+                    format!("{}%", bytes * 100 / total)
+                };
+                ui.label(RichText::new(info).size(12.0).color(TEXT));
+            });
+        });
+        if progress.is_some() || bytes > 0 {
+            ui.add(egui::ProgressBar::new(frac).desired_height(6.0).fill(ACCENT));
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{} / {}", size(bytes), size(total)))
+                        .size(12.0)
+                        .color(SECONDARY),
+                );
+                if !active && bytes > 0 {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .link(RichText::new(t("Hapus progres", "Discard progress")).size(12.0))
+                            .clicked()
+                        {
+                            self.download = plan.discard().err();
+                            self.saved_bytes = plan.saved();
+                        }
+                    });
+                }
+            });
+        }
+    }
+
     fn model_card(&mut self, ui: &mut Ui) {
         let english = self.config.language == Language::English;
         let t = |id, en| if english { en } else { id };
@@ -1148,19 +1315,25 @@ impl App {
         ui.add_enabled_ui(!phase.busy(), |ui| {
             field_label(ui, t("Mesin ASR", "ASR engine"));
             let previous = self.engine;
-            let response = combo(
-                ui,
-                egui::ComboBox::from_id_salt("engine")
-                    .width(ui.available_width())
-                    .selected_text(self.engine.label()),
-                &self.icons.chevron,
-                |ui| {
-                    for engine in Engine::ALL {
-                        interactive(ui, |ui| ui.selectable_value(&mut self.engine, engine, engine.label()));
-                    }
-                },
-            );
+            let active = self.downloading();
+            let response = ui
+                .add_enabled_ui(!active, |ui| {
+                    combo(
+                        ui,
+                        egui::ComboBox::from_id_salt("engine")
+                            .width(ui.available_width())
+                            .selected_text(self.engine.label()),
+                        &self.icons.chevron,
+                        |ui| {
+                            for engine in Engine::ALL {
+                                interactive(ui, |ui| ui.selectable_value(&mut self.engine, engine, engine.label()));
+                            }
+                        },
+                    )
+                })
+                .inner;
             if previous != self.engine {
+                self.download = None;
                 self.form_changed = Some((std::time::Instant::now(), ui.ctx().content_rect().height()));
             }
             let slide = flash_amount(ui, self.form_changed.map(|v| v.0), 0.30);
@@ -1180,7 +1353,7 @@ impl App {
                     }
                     return;
                 }
-                if response.clicked() || previous != self.engine {
+                if (response.clicked() || previous != self.engine) && !active {
                     self.refresh_models();
                 }
                 if previous != self.engine {
@@ -1198,17 +1371,28 @@ impl App {
                 } else {
                     (t("File model ASR", "ASR model file"), Pick::GgmlFile)
                 };
-                let (path, valid) = self.asr_path_mut(engine);
-                model_field(ui, label, pick, engine.default_name(), path, valid, english);
-                model_field(
-                    ui,
-                    "VAD (Silero)",
-                    Pick::GgmlFile,
-                    &format!(r"{}\{}", config::VAD_DIR, config::VAD_FILE),
-                    &mut self.vad,
-                    &mut self.model_valid[3],
-                    english,
-                );
+                let old = self.model_valid;
+                ui.add_enabled_ui(!active, |ui| {
+                    let (path, valid) = self.asr_path_mut(engine);
+                    model_field(ui, label, pick, engine.default_name(), path, valid, english);
+                    model_field(
+                        ui,
+                        "VAD (Silero)",
+                        Pick::GgmlFile,
+                        &format!(r"{}\{}", config::VAD_DIR, config::VAD_FILE),
+                        &mut self.vad,
+                        &mut self.model_valid[3],
+                        english,
+                    );
+                });
+                if old != self.model_valid {
+                    self.download = None;
+                    self.saved_bytes = self.plan().saved();
+                }
+                if self.plan().total() > 0 {
+                    self.download_controls(ui, english);
+                    return;
+                }
                 let selected = self.selected_asr();
                 let same = loaded.as_ref().is_some_and(|(e, a, v)| {
                     *e == self.engine && Some(a) == selected.as_ref() && Some(v) == self.vad.as_ref()
@@ -1225,20 +1409,7 @@ impl App {
                         && let (Some(asr), Some(vad)) = (selected.clone(), self.vad.clone())
                     {
                         self.refresh_models();
-                        self.config.engine = self.engine;
-                        match self.engine {
-                            Engine::Whisper => self.config.asr_model = Some(asr.clone()),
-                            Engine::Qwen3Asr => self.config.qwen_model = Some(asr.clone()),
-                            Engine::Qwen3Asr17 => self.config.qwen17_model = Some(asr.clone()),
-                            Engine::GoogleChirp3 | Engine::DeepSeekAsr => unreachable!(),
-                        }
-                        self.config.vad_model = Some(vad.clone());
-                        self.save_config();
-                        self.core.send(Cmd::Load {
-                            engine: self.engine,
-                            asr,
-                            vad,
-                        });
+                        self.load_selected(asr, vad);
                     }
                     if action_button(ui, true, false, button_width, t("Kosakata", "Vocabulary")).clicked() {
                         self.vocabulary_draft = Some(self.config.vocabulary.as_str().to_owned());
@@ -1488,11 +1659,12 @@ impl App {
             ui.label(RichText::new(message(&self.config_error, english)).small().color(WARN));
             if secondary(
                 ui,
-                !self.core.status().phase.busy(),
+                !self.core.status().phase.busy() && !self.downloading(),
                 t("Reset konfigurasi ke default", "Reset configuration"),
             )
             .clicked()
             {
+                self.download = None;
                 self.config = Config::default();
                 self.configure_focus(ui.ctx());
                 self.engine = self.config.engine;
@@ -2015,7 +2187,9 @@ fn model_field(
                     p.display()
                 ));
             }
-            None => {}
+            None => {
+                response.on_hover_text(format!(r"models\{default}"));
+            }
         }
         let pick_btn = action_button(ui, true, false, ui.available_width(), t("Pilih", "Browse"));
         let a11y_label = format!("{} {label}", t("Pilih", "Browse"));
@@ -2035,17 +2209,12 @@ fn model_field(
             }
         }
     });
-    if !exists {
+    if !exists && path.is_some() {
         ui.label(
-            RichText::new(if path.is_some() {
-                t(
-                    "Model tidak lengkap atau tidak ditemukan.",
-                    "Model incomplete or not found.",
-                )
-                .into()
-            } else {
-                format!("{} models\\{default}", t("Belum ada di", "Missing from"))
-            })
+            RichText::new(t(
+                "Model tidak lengkap atau tidak ditemukan.",
+                "Model incomplete or not found.",
+            ))
             .small()
             .color(WARN),
         );
@@ -2054,6 +2223,7 @@ fn model_field(
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_download(ctx);
         if self.window.open_requested.swap(false, Ordering::SeqCst) {
             let hwnd = self.window.hwnd.load(Ordering::SeqCst);
             if self.startup.is_none() {

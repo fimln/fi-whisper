@@ -11,6 +11,7 @@ cuda = ["whisper-rs/cuda"]
 qwen-cuda = ["qwen3-asr/cuda", "candle-core/cuda"]
 
 [dependencies]
+ring = "=0.17.14"
 eframe = { version = "=0.37.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links"] }
 rfd = "=0.17.2"
 whisper-rs = { version = "=0.16.0", features = ["raw-api"] }

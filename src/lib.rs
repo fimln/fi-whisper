@@ -3,6 +3,7 @@ mod audio;
 mod cloud;
 mod config;
 mod controller;
+mod download;
 mod focus;
 mod theme;
 mod transcribe;

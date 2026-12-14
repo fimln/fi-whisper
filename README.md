@@ -11,6 +11,8 @@
 
 <p align="center">Automatic Speech Recognition (ASR) software for Windows. Run locally without internet, or use Google Chirp and DeepSeek ASR. Built with Rust. Because your rambling is your business, i give you zero telemetry.</p>
 
+<p align="center"><a href="https://github.com/fimln/fi-whisper/releases/latest/download/fi-whisper-windows-x64.zip"><strong>Download for Windows x64 (Portable ZIP)</strong></a></p>
+
 <p align="center"><img src="assets/screenshot.png" width="620" alt="fi-whisper main window with Chirp 3 ready, a dictation timer, and an empty result panel"></p>
 
 ## License
