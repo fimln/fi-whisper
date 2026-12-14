@@ -731,6 +731,7 @@ impl Controller {
                     Outcome::NoSpeech => {
                         st.note = NO_SPEECH_NOTICE.into();
                     }
+                    #[cfg(feature = "local")]
                     Outcome::Cancelled => st.note = "Proses dibatalkan.".into(),
                     Outcome::Failed(e) => {
                         st.phase = Phase::Error;
@@ -880,6 +881,22 @@ mod tests {
     }
 
     #[test]
+    fn switching_cloud_engines_needs_no_models() {
+        let (tx, rx) = mpsc::channel();
+        let mut c = Controller::new(tx);
+        for engine in [Engine::DeepSeekAsr, Engine::GoogleChirp3] {
+            c.handle(Cmd::Load {
+                engine,
+                asr: PathBuf::new(),
+                vad: PathBuf::new(),
+            });
+            c.handle(recv(&rx));
+            assert_eq!(c.st().phase, Phase::CloudIdle);
+            assert_eq!(c.st().loaded.as_ref().unwrap().0, engine);
+        }
+    }
+
+    #[test]
     fn dropping_handle_stops_threads_despite_remaining_senders() {
         let repaint = Arc::new(());
         let weak_repaint = Arc::downgrade(&repaint);
@@ -968,7 +985,10 @@ mod tests {
         c.handle(recv(&rx));
         let st = c.st();
         assert_eq!(st.phase, Phase::Error);
+        #[cfg(feature = "local")]
         assert!(st.error.contains("VAD"), "{}", st.error);
+        #[cfg(not(feature = "local"))]
+        assert_eq!(st.error, "Model lokal tidak tersedia.");
     }
 
     #[test]

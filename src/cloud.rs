@@ -470,7 +470,24 @@ struct Reservation {
     month: String,
     project: String,
 }
+fn lock_usage() -> Result<std::fs::File, String> {
+    let dir = config::app_dir().ok_or("Lokasi penggunaan tidak tersedia.")?;
+    let lock = || -> std::io::Result<_> {
+        std::fs::create_dir_all(&dir)?;
+        let file = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join("cloud-usage.lock"))?;
+        file.lock()?;
+        Ok(file)
+    };
+    lock().map_err(|_| "Penghitung penggunaan tidak dapat dikunci.".into())
+}
+
 fn reserve(project: &str, monthly_limit_minutes: u32) -> Result<Reservation, String> {
+    let _lock = lock_usage()?;
     let mut usage = read_usage()?;
     let month = month();
     let seconds = usage
@@ -490,6 +507,7 @@ fn reserve(project: &str, monthly_limit_minutes: u32) -> Result<Reservation, Str
     })
 }
 fn settle(r: Reservation, seconds: u64) -> Result<(), String> {
+    let _lock = lock_usage()?;
     let mut usage = read_usage()?;
     let total = usage.months.entry(r.month).or_default().entry(r.project).or_default();
     *total = total.saturating_sub(120).saturating_add(seconds);

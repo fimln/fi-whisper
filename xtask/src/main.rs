@@ -36,7 +36,8 @@ fn dispatch(root: &Path, args: &[String]) -> Result<i32, String> {
             cuda::setup(root, rest)?;
             Ok(0)
         }
-        "build" | "clippy" | "test" | "check" | "run" => cuda::run_cargo(root, cmd, rest),
+        "build" => package::build(root, rest),
+        "clippy" | "test" | "check" | "run" => cuda::run_cargo(root, cmd, rest),
         "cuda" => {
             if let Some((subcmd, subrest)) = rest.split_first() {
                 cuda::run_cargo(root, subcmd, subrest)
@@ -74,9 +75,10 @@ Pemakaian: cargo xtask <perintah> [argumen...]
 
 Perintah:
   setup-cuda [--release <versi>]    Unduh redistributable CUDA ke .local/cuda-<versi>
-  build|clippy|test|check|run ...   Jalankan cargo dengan fitur cuda,qwen-cuda
+  build --locked --release          Bangun versi lengkap dan Cloud Only
+  clippy|test|check|run ...         Jalankan cargo dengan fitur cuda,qwen-cuda
   cuda [<subcmd> ...]               Jalankan subcommand cargo lain di lingkungan CUDA
-  package                           Bangun rilis CUDA dan kemas ke dist/fi-whisper
+  package                           Bangun dan kemas kedua versi ke dist/
   test-model [--model-dir <dir>] [--cpu] [--self-test]
                                     Uji model Whisper + Silero lewat whisper-cli b5454
   make-logo                         Render ulang assets/logo.* dan ikon Octicons RGBA"

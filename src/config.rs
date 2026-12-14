@@ -6,16 +6,22 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "local")]
 pub const ASR_FILE: &str = "ggml-large-v3-turbo.bin";
+#[cfg(feature = "local")]
 pub const VAD_FILE: &str = "ggml-silero-v6.2.0.bin";
+#[cfg(feature = "local")]
 pub const ASR_DIR: &str = "whisper-large-v3-turbo";
+#[cfg(feature = "local")]
 pub const VAD_DIR: &str = "silero-vad-v6.2.0";
+#[cfg(feature = "local")]
 pub const QWEN_DIR: &str = "Qwen3-ASR-0.6B-hf";
+#[cfg(feature = "local")]
 pub const QWEN17_DIR: &str = "Qwen3-ASR-1.7B-hf";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Engine {
-    #[default]
+    #[cfg_attr(feature = "local", default)]
     #[serde(rename = "whisper")]
     Whisper,
     #[serde(rename = "qwen3-asr")]
@@ -23,12 +29,16 @@ pub enum Engine {
     #[serde(rename = "qwen3-asr-1.7b")]
     Qwen3Asr17,
     #[serde(rename = "google-chirp-3")]
+    #[cfg_attr(not(feature = "local"), default)]
     GoogleChirp3,
     #[serde(rename = "deepseek-asr")]
     DeepSeekAsr,
 }
 
 impl Engine {
+    #[cfg(not(feature = "local"))]
+    pub const ALL: [Self; 2] = [Self::GoogleChirp3, Self::DeepSeekAsr];
+    #[cfg(feature = "local")]
     pub const ALL: [Self; 5] = [
         Self::Whisper,
         Self::Qwen3Asr,
@@ -57,6 +67,7 @@ impl Engine {
         }
     }
 
+    #[cfg(feature = "local")]
     pub fn is_qwen(self) -> bool {
         matches!(self, Self::Qwen3Asr | Self::Qwen3Asr17)
     }
@@ -65,6 +76,7 @@ impl Engine {
         matches!(self, Self::GoogleChirp3 | Self::DeepSeekAsr)
     }
 
+    #[cfg(feature = "local")]
     pub fn default_name(self) -> &'static str {
         match self {
             Self::Whisper => r"whisper-large-v3-turbo\ggml-large-v3-turbo.bin",
@@ -96,6 +108,7 @@ impl Language {
 
     pub const ALL: [Self; 3] = [Self::Indonesian, Self::Auto, Self::English];
 
+    #[cfg(feature = "local")]
     pub fn code(self) -> Option<&'static str> {
         match self {
             Self::Indonesian => Some("id"),
@@ -112,6 +125,7 @@ impl Language {
         }
     }
 
+    #[cfg(feature = "local")]
     pub fn qwen_name(self) -> Option<&'static str> {
         match self {
             Self::Indonesian => Some("Indonesian"),
@@ -216,7 +230,7 @@ impl Default for Config {
         Self {
             google: GoogleConfig::default(),
             deepseek: DeepSeekConfig::default(),
-            engine: Engine::Whisper,
+            engine: Engine::default(),
             asr_model: None,
             qwen_model: None,
             qwen17_model: None,
@@ -225,7 +239,7 @@ impl Default for Config {
             language: Language::Indonesian,
             hold_to_talk: false,
             vocabulary: Vocabulary::default(),
-            shortcut: "Ctrl+Alt+Space".into(),
+            shortcut: DEFAULT_SHORTCUT.into(),
             close_to_tray: true,
             auto_startup: false,
             focus_enabled: false,
@@ -234,12 +248,28 @@ impl Default for Config {
     }
 }
 
+pub const APP_ID: &str = if cfg!(feature = "local") {
+    "fi-whisper"
+} else {
+    "fi-whisper-cloud"
+};
+pub const APP_NAME: &str = if cfg!(feature = "local") {
+    "fi-whisper"
+} else {
+    "fi-whisper Cloud"
+};
+const DEFAULT_SHORTCUT: &str = if cfg!(feature = "local") {
+    "Ctrl+Alt+Space"
+} else {
+    "Ctrl+Alt+Shift+Space"
+};
+
 pub fn app_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("fi-whisper"))
 }
 
 pub fn config_path() -> Option<PathBuf> {
-    app_dir().map(|d| d.join("config.json"))
+    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join(APP_ID).join("config.json"))
 }
 
 pub fn google_adc_path() -> Option<PathBuf> {
@@ -278,6 +308,7 @@ pub fn save(path: &Path, config: &Config) -> io::Result<()> {
     fs::rename(&tmp, path)
 }
 
+#[cfg(feature = "local")]
 pub fn default_model(dir: &str, file: &str) -> Option<PathBuf> {
     model_candidates(dir)
         .map(|d| d.join(file))
@@ -285,6 +316,7 @@ pub fn default_model(dir: &str, file: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+#[cfg(feature = "local")]
 pub fn validate_qwen_dir(dir: &Path) -> Result<(), String> {
     for file in ["config.json", "tokenizer.json"] {
         if !dir.join(file).is_file() {
@@ -315,10 +347,12 @@ pub fn validate_qwen_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "local")]
 pub fn default_model_dir(dir: &str) -> Option<PathBuf> {
     model_candidates(dir).find(|p| validate_qwen_dir(p).is_ok())
 }
 
+#[cfg(feature = "local")]
 fn model_candidates(name: &str) -> impl Iterator<Item = PathBuf> {
     let mut candidates = Vec::new();
     if let Some(dir) = app_dir() {
@@ -340,6 +374,7 @@ fn model_candidates(name: &str) -> impl Iterator<Item = PathBuf> {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "local")]
     #[test]
     fn qwen_requires_complete_single_or_sharded_checkpoint() {
         let dir = std::env::temp_dir().join(format!("fi-whisper-qwen-{}", std::process::id()));
@@ -412,7 +447,10 @@ mod tests {
         assert_eq!(config.language, Language::English);
         assert!(!config.focus_enabled);
         assert!(!config.keep_screen_on);
+        #[cfg(feature = "local")]
         assert_eq!(config.engine, Engine::Whisper);
+        #[cfg(not(feature = "local"))]
+        assert_eq!(config.engine, Engine::GoogleChirp3);
         let config: Config = serde_json::from_str(r#"{"engine":"qwen3-asr"}"#).unwrap();
         assert_eq!(config.engine, Engine::Qwen3Asr);
         let config: Config = serde_json::from_str(r#"{"engine":"qwen3-asr-1.7b"}"#).unwrap();
@@ -420,12 +458,22 @@ mod tests {
         let config: Config = serde_json::from_str(r#"{"engine":"deepseek-asr"}"#).unwrap();
         assert_eq!(config.engine, Engine::DeepSeekAsr);
         assert_eq!(config.deepseek.monthly_limit_minutes, 600);
-        assert_eq!(config.shortcut, "Ctrl+Alt+Space");
+        assert_eq!(config.shortcut, DEFAULT_SHORTCUT);
         assert!(config.close_to_tray);
         assert!(!config.auto_startup);
         let config: Config = serde_json::from_str(r#"{"close_hint_shown":true}"#).unwrap();
         assert!(config.close_to_tray);
         assert!(!config.auto_startup);
+    }
+
+    #[cfg(not(feature = "local"))]
+    #[test]
+    fn cloud_defaults_are_isolated() {
+        let c = Config::default();
+        assert_eq!(c.engine, Engine::GoogleChirp3);
+        assert_eq!(Engine::ALL, [Engine::GoogleChirp3, Engine::DeepSeekAsr]);
+        assert_ne!(c.shortcut, "Ctrl+Alt+Space");
+        assert_eq!(APP_ID, "fi-whisper-cloud");
     }
 
     #[test]

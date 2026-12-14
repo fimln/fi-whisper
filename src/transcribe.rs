@@ -1,21 +1,32 @@
 use crate::config::{Engine, Language};
+#[cfg(feature = "local")]
 use std::ffi::{CStr, c_char, c_void};
 use std::panic::{self, AssertUnwindSafe};
-use std::path::{Path, PathBuf};
+#[cfg(feature = "local")]
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, Once};
+#[cfg(feature = "local")]
+use std::sync::{Mutex, Once};
 use std::thread;
 use std::time::{Duration, Instant};
+#[cfg(feature = "local")]
 use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState, WhisperVadContext,
     WhisperVadContextParams, WhisperVadParams,
 };
 
+#[cfg(feature = "local")]
 const SAMPLES_PER_CS: f32 = 160.0;
+#[cfg(feature = "local")]
 const RANGE_PAD: usize = 3_200;
+#[cfg(feature = "local")]
 const MIN_ASR: usize = 16_000;
+#[cfg(feature = "local")]
 const NO_SPEECH_MAX: f32 = 0.6;
+#[cfg(feature = "local")]
 const QWEN_MAX_TOKENS: usize = 1024;
 
 pub enum Job {
@@ -33,7 +44,7 @@ pub enum Job {
     },
     #[cfg(test)]
     Panic,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "local"))]
     Block {
         entered: mpsc::Sender<()>,
         release: mpsc::Receiver<()>,
@@ -47,6 +58,7 @@ pub struct WorkerGone;
 pub enum Outcome {
     Text(String),
     NoSpeech,
+    #[cfg(feature = "local")]
     Cancelled,
     Failed(String),
 }
@@ -133,16 +145,19 @@ impl Drop for Worker {
     }
 }
 
+#[cfg(feature = "local")]
 struct Models {
     asr: Asr,
     vad: WhisperVadContext,
 }
 
+#[cfg(feature = "local")]
 enum Asr {
     Whisper(WhisperAsr),
     Qwen(Box<qwen3_asr::AsrInference>),
 }
 
+#[cfg(feature = "local")]
 struct WhisperAsr {
     state: WhisperState,
     ctx: WhisperContext,
@@ -159,7 +174,9 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 }
 
 fn run(rx: mpsc::Receiver<Job>, cancelled: Arc<AtomicU64>, events: &impl Fn(Event)) {
+    #[cfg(feature = "local")]
     let mut models: Option<Models> = None;
+    #[cfg(feature = "local")]
     let threads = thread::available_parallelism().map_or(4, |n| n.get().min(8)) as i32;
     while let Ok(job) = rx.recv() {
         if cancelled.load(Ordering::SeqCst) == u64::MAX {
@@ -169,9 +186,12 @@ fn run(rx: mpsc::Receiver<Job>, cancelled: Arc<AtomicU64>, events: &impl Fn(Even
             Job::Shutdown => break,
             Job::Load { engine, asr, vad } => {
                 let started = Instant::now();
+                #[cfg(feature = "local")]
                 take_log();
+                #[cfg(feature = "local")]
                 let had_models = models.take().is_some();
                 if engine.is_cloud() {
+                    #[cfg(feature = "local")]
                     if had_models {
                         reset_cuda_device();
                     }
@@ -186,30 +206,36 @@ fn run(rx: mpsc::Receiver<Job>, cancelled: Arc<AtomicU64>, events: &impl Fn(Even
                     continue;
                 }
                 if asr.as_os_str().is_empty() || vad.as_os_str().is_empty() {
+                    #[cfg(feature = "local")]
                     if had_models {
                         reset_cuda_device();
                     }
                     events(Event::MissingModel);
                     continue;
                 }
-                install_log_capture();
-                match load(engine, &asr, &vad, threads) {
-                    Ok((new, qwen_backend)) => {
-                        models = Some(new);
-                        let diagnostics = take_log();
-                        let backend = qwen_backend.unwrap_or_else(|| backend_summary(&diagnostics));
-                        events(Event::Loaded {
-                            engine,
-                            backend,
-                            asr,
-                            vad,
-                            diagnostics,
-                            took: started.elapsed(),
-                        });
-                    }
-                    Err(e) => {
-                        reset_cuda_device();
-                        events(Event::LoadFailed(e));
+                #[cfg(not(feature = "local"))]
+                events(Event::LoadFailed("Model lokal tidak tersedia.".into()));
+                #[cfg(feature = "local")]
+                {
+                    install_log_capture();
+                    match load(engine, &asr, &vad, threads) {
+                        Ok((new, qwen_backend)) => {
+                            models = Some(new);
+                            let diagnostics = take_log();
+                            let backend = qwen_backend.unwrap_or_else(|| backend_summary(&diagnostics));
+                            events(Event::Loaded {
+                                engine,
+                                backend,
+                                asr,
+                                vad,
+                                diagnostics,
+                                took: started.elapsed(),
+                            });
+                        }
+                        Err(e) => {
+                            reset_cuda_device();
+                            events(Event::LoadFailed(e));
+                        }
                     }
                 }
             }
@@ -223,6 +249,7 @@ fn run(rx: mpsc::Receiver<Job>, cancelled: Arc<AtomicU64>, events: &impl Fn(Even
                     audio: Duration::from_secs_f64(samples.len() as f64 / 16_000.0),
                     ..Timing::default()
                 };
+                #[cfg(feature = "local")]
                 let (outcome, timing) = match models.as_mut() {
                     None => (Outcome::Failed("Model belum dimuat.".into()), timing),
                     Some(m) => transcribe(
@@ -235,6 +262,11 @@ fn run(rx: mpsc::Receiver<Job>, cancelled: Arc<AtomicU64>, events: &impl Fn(Even
                         timing,
                     ),
                 };
+                #[cfg(not(feature = "local"))]
+                let outcome = {
+                    drop((language, vocabulary));
+                    Outcome::Failed("Model lokal tidak tersedia.".into())
+                };
                 events(Event::Finished {
                     session,
                     outcome,
@@ -243,18 +275,20 @@ fn run(rx: mpsc::Receiver<Job>, cancelled: Arc<AtomicU64>, events: &impl Fn(Even
             }
             #[cfg(test)]
             Job::Panic => panic!("uji panic worker"),
-            #[cfg(test)]
+            #[cfg(all(test, feature = "local"))]
             Job::Block { entered, release } => {
-                entered.send(()).unwrap();
+                assert!(entered.send(()).is_ok());
                 let _ = release.recv();
             }
         }
     }
+    #[cfg(feature = "local")]
     if models.take().is_some() {
         reset_cuda_device();
     }
 }
 
+#[cfg(feature = "local")]
 fn reset_cuda_device() {
     #[cfg(feature = "cuda")]
     unsafe {
@@ -265,11 +299,13 @@ fn reset_cuda_device() {
     }
 }
 
+#[cfg(feature = "local")]
 fn path_str(path: &Path) -> Result<&str, String> {
     path.to_str()
         .ok_or_else(|| format!("Path model tidak valid: {}", path.display()))
 }
 
+#[cfg(feature = "local")]
 fn load(engine: Engine, asr: &Path, vad: &Path, threads: i32) -> Result<(Models, Option<String>), String> {
     if !vad.is_file() {
         return Err(format!("File model VAD tidak ditemukan: {}", vad.display()));
@@ -302,6 +338,7 @@ fn load(engine: Engine, asr: &Path, vad: &Path, threads: i32) -> Result<(Models,
     Ok((Models { asr, vad }, backend))
 }
 
+#[cfg(feature = "local")]
 fn load_whisper(asr: &Path, use_gpu: bool) -> Result<WhisperAsr, String> {
     if !asr.is_file() {
         return Err(format!("File model ASR tidak ditemukan: {}", asr.display()));
@@ -321,6 +358,7 @@ fn load_whisper(asr: &Path, use_gpu: bool) -> Result<WhisperAsr, String> {
     })
 }
 
+#[cfg(feature = "local")]
 fn load_qwen(dir: &Path) -> Result<(qwen3_asr::AsrInference, String), String> {
     if !dir.is_dir() {
         return Err(format!("Folder model Qwen3-ASR tidak ditemukan: {}", dir.display()));
@@ -347,6 +385,7 @@ fn load_qwen(dir: &Path) -> Result<(qwen3_asr::AsrInference, String), String> {
 }
 
 #[cfg(feature = "qwen-cuda")]
+#[cfg(feature = "local")]
 fn load_qwen_cuda(dir: &Path) -> Result<qwen3_asr::AsrInference, String> {
     crate::windows::cuda_runtime(true)?;
     let device = candle_core::Device::new_cuda(0).map_err(|e| e.to_string())?;
@@ -359,12 +398,14 @@ fn load_qwen_cuda(dir: &Path) -> Result<qwen3_asr::AsrInference, String> {
 }
 
 #[cfg_attr(not(feature = "qwen-cuda"), allow(dead_code))]
+#[cfg(feature = "local")]
 fn short_error(e: &str) -> String {
     let e = e.rsplit_once("DriverError(").map_or(e, |(_, r)| r);
     let e: String = e.chars().take(48).collect();
     e.split([',', '(']).next().unwrap_or(&e).trim().to_owned()
 }
 
+#[cfg(feature = "local")]
 pub fn speech_range(segments: &[(f32, f32)], len: usize) -> Option<(usize, usize)> {
     let first = segments.first()?.0;
     let last = segments.iter().map(|s| s.1).fold(first, f32::max);
@@ -373,6 +414,7 @@ pub fn speech_range(segments: &[(f32, f32)], len: usize) -> Option<(usize, usize
     (start < end).then_some((start, end))
 }
 
+#[cfg(feature = "local")]
 fn transcribe(
     m: &mut Models,
     session: u64,
@@ -423,6 +465,7 @@ fn transcribe(
     }
 }
 
+#[cfg(feature = "local")]
 fn run_whisper(
     w: &mut WhisperAsr,
     session: u64,
@@ -474,6 +517,7 @@ fn run_whisper(
     })))
 }
 
+#[cfg(feature = "local")]
 fn run_qwen(
     q: &qwen3_asr::AsrInference,
     session: u64,
@@ -494,16 +538,19 @@ fn run_qwen(
     Ok(clean_qwen_text(&result.text))
 }
 
+#[cfg(feature = "local")]
 pub fn clean_qwen_text(raw: &str) -> String {
     let text = raw.rsplit_once("<asr_text>").map_or(raw, |(_, t)| t);
     join_segments([text.to_owned()])
 }
 
+#[cfg(feature = "local")]
 struct AbortData {
     cancelled: Arc<AtomicU64>,
     session: u64,
 }
 
+#[cfg(feature = "local")]
 unsafe extern "C" fn abort_callback(user_data: *mut c_void) -> bool {
     let data = unsafe { &*(user_data as *const AbortData) };
     data.cancelled.load(Ordering::SeqCst) >= data.session
@@ -522,9 +569,12 @@ pub fn join_segments(segments: impl IntoIterator<Item = String>) -> String {
     out
 }
 
+#[cfg(feature = "local")]
 static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+#[cfg(feature = "local")]
 static LOG_ONCE: Once = Once::new();
 
+#[cfg(feature = "local")]
 fn install_log_capture() {
     LOG_ONCE.call_once(|| unsafe {
         whisper_rs::whisper_rs_sys::whisper_log_set(Some(log_callback), std::ptr::null_mut());
@@ -532,6 +582,7 @@ fn install_log_capture() {
     });
 }
 
+#[cfg(feature = "local")]
 unsafe extern "C" fn log_callback(
     _level: whisper_rs::whisper_rs_sys::ggml_log_level,
     text: *const c_char,
@@ -553,10 +604,12 @@ unsafe extern "C" fn log_callback(
     }
 }
 
+#[cfg(feature = "local")]
 fn take_log() -> Vec<String> {
     LOG.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default()
 }
 
+#[cfg(feature = "local")]
 fn backend_summary(log: &[String]) -> String {
     let gpu = log.iter().find_map(|l| {
         l.strip_prefix("whisper_backend_init_gpu: using ")
@@ -569,6 +622,7 @@ fn backend_summary(log: &[String]) -> String {
     }
 }
 
+#[cfg(feature = "local")]
 #[cfg(test)]
 mod tests {
     use super::*;

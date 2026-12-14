@@ -1,35 +1,64 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::cuda::{self, CUDA_RELEASE, CUDA_RUNTIME_DLLS};
 
-pub fn run(root: &Path) -> Result<(), String> {
-    let build_args = ["--locked".to_string(), "--release".to_string()];
-    let code = cuda::run_cargo(root, "build", &build_args)?;
-    if code != 0 {
-        return Err(format!("Build CUDA gagal dengan kode {code}."));
-    }
+const CLOUD_BINARY: &str = "target/x86_64-pc-windows-msvc/cloud/fi-whisper.exe";
 
-    let cuda = cuda::cuda_dir(root, CUDA_RELEASE);
-    let dist = root.join("dist").join("fi-whisper");
-    if dist.exists() {
-        fs::remove_dir_all(&dist).map_err(|e| format!("gagal membersihkan {}: {e}", dist.display()))?;
+pub fn build(root: &Path, args: &[String]) -> Result<i32, String> {
+    let code = cuda::run_cargo(root, "build", args)?;
+    if code != 0 || !args.iter().any(|a| a == "--release") || args.iter().any(|a| a.contains("inspection")) {
+        return Ok(code);
     }
+    let status = Command::new("cargo")
+        .current_dir(root)
+        .env(
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS",
+            "-C target-feature=+crt-static",
+        )
+        .args([
+            "build",
+            "--locked",
+            "--no-default-features",
+            "--profile",
+            "cloud",
+            "--target",
+            "x86_64-pc-windows-msvc",
+        ])
+        .status()
+        .map_err(|e| format!("Build Cloud Only gagal: {e}"))?;
+    Ok(status.code().unwrap_or(1))
+}
+
+pub fn run(root: &Path) -> Result<(), String> {
+    let code = build(root, &["--locked".into(), "--release".into()])?;
+    if code != 0 {
+        return Err(format!("Build gagal dengan kode {code}."));
+    }
+    package(root, "fi-whisper", "target/release/fi-whisper.exe", true)?;
+    package(root, "fi-whisper-cloud", CLOUD_BINARY, false)
+}
+
+fn package(root: &Path, name: &str, binary: &str, local: bool) -> Result<(), String> {
+    let dist = root.join("dist").join(name);
     let licenses = dist.join("licenses");
     fs::create_dir_all(&licenses).map_err(|e| format!("gagal membuat {}: {e}", licenses.display()))?;
 
-    copy_file(
-        &root.join("target").join("release").join("fi-whisper.exe"),
-        &dist.join("fi-whisper.exe"),
-    )?;
-    copy_file(&root.join("assets").join("logo.ico"), &dist.join("logo.ico"))?;
-
-    let cuda_bin = cuda.join("bin").join("x64");
-    for &dll in CUDA_RUNTIME_DLLS {
-        copy_file(&cuda_bin.join(dll), &dist.join(dll))?;
+    copy_file(&root.join(binary), &dist.join(format!("{name}.exe")))?;
+    copy_file(&root.join("assets/logo.ico"), &dist.join("logo.ico"))?;
+    if local {
+        let cuda = cuda::cuda_dir(root, CUDA_RELEASE);
+        let cuda_bin = cuda.join("bin/x64");
+        for &dll in CUDA_RUNTIME_DLLS {
+            copy_file(&cuda_bin.join(dll), &dist.join(dll))?;
+        }
+        copy_file(&cuda.join("LICENSE"), &licenses.join("NVIDIA-CUDA-EULA.txt"))?;
     }
-
-    copy_file(&cuda.join("LICENSE"), &licenses.join("NVIDIA-CUDA-EULA.txt"))?;
+    copy_file(
+        &root.join("assets/icons/OCTICONS-LICENSE.txt"),
+        &licenses.join("OCTICONS-LICENSE.txt"),
+    )?;
     copy_file(&root.join("LICENSE"), &licenses.join("fi-whisper-MIT.txt"))?;
     copy_file(
         &root.join("assets").join("LICENSE-5mdt.txt"),
@@ -58,6 +87,7 @@ pub fn run(root: &Path) -> Result<(), String> {
     collect_files(&dist, &dist, &mut files)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
+    println!("{name}");
     println!("{:<40} {:>8}", "File", "MB");
     println!("{:-<40} {:-<8}", "", "");
     for (rel, len) in files {

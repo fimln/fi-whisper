@@ -53,7 +53,7 @@ flowchart LR
 
 Press the shortcut, talk, then press it again to stop. Enable **Hold shortcut to talk** in Settings to record while holding the shortcut and finish on release. **Vocabulary** in the **Model** section of Settings accepts names and terms, one per line, for local Whisper and Qwen recognition. Your words land in the target app. Recording stops automatically after two minutes, audio and results stay in RAM. The GUI button keeps results inside fi-whisper for manual copying.
 
-Settings (engine, models, microphone, language, shortcut) live in `%LOCALAPPDATA%\fi-whisper\config.json`. Choose whether closing the window hides it to the tray or quits. Select **English (US)** under Language to switch the interface to English and use English recognition.
+Settings live in `%LOCALAPPDATA%\fi-whisper\config.json`. Cloud Only keeps its own settings in `%LOCALAPPDATA%\fi-whisper-cloud\config.json`. Choose whether closing the window hides it to the tray or quits. Select **English (US)** under Language to switch the interface to English and use English recognition.
 
 ## Build
 
@@ -62,9 +62,9 @@ Building it for yourself? Bring it on! You need Rust (MSVC 1.95+), Visual Studio
 ```powershell
 cargo build --locked --release                         # CPU
 cargo xtask setup-cuda                                 # once: ~460 MB of CUDA 13.2.2 components in .local/
-cargo xtask build --locked --release                   # Whisper + Qwen on GPU
+cargo xtask build --locked --release                   # Full (CUDA + cloud) and Cloud Only (Chirp 3 + DeepSeek ASR)
 cargo xtask test --release -- --ignored fixture --nocapture
-cargo xtask package                                    # dist/fi-whisper: exe, CUDA DLLs, logo, licenses
+cargo xtask package                                    # dist/fi-whisper and dist/fi-whisper-cloud
 ```
 
 ### Cloud setup

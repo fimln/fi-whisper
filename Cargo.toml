@@ -6,17 +6,19 @@ rust-version = "1.95"
 license = "MIT"
 
 [features]
+default = ["local"]
+local = ["dep:ring", "dep:rfd", "dep:whisper-rs", "dep:qwen3-asr", "dep:candle-core"]
 inspection = ["eframe/inspection"]
-cuda = ["whisper-rs/cuda"]
-qwen-cuda = ["qwen3-asr/cuda", "candle-core/cuda"]
+cuda = ["local", "whisper-rs/cuda"]
+qwen-cuda = ["local", "qwen3-asr/cuda", "candle-core/cuda"]
 
 [dependencies]
-ring = "=0.17.14"
+ring = { optional = true, version = "=0.17.14" }
 eframe = { version = "=0.37.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links"] }
-rfd = "=0.17.2"
-whisper-rs = { version = "=0.16.0", features = ["raw-api"] }
-qwen3-asr = { path = "vendor/qwen3-asr", default-features = false }
-candle-core = "=0.9.2"
+rfd = { optional = true, version = "=0.17.2" }
+whisper-rs = { optional = true, version = "=0.16.0", features = ["raw-api"] }
+qwen3-asr = { optional = true, path = "vendor/qwen3-asr", default-features = false }
+candle-core = { optional = true, version = "=0.9.2" }
 raw-window-handle = "=0.6.2"
 cpal = "=0.18.2"
 rubato = "=5.0.1"
@@ -44,6 +46,13 @@ debug = false
 opt-level = "s"
 lto = "thin"
 strip = true
+
+[profile.cloud]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
 
 [lints.clippy]
 unwrap_used = "deny"

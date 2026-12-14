@@ -2,13 +2,16 @@
 
 use eframe::egui::{self, Align, Layout, RichText, Ui, vec2};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::path::{Path, PathBuf};
+#[cfg(feature = "local")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::Duration;
 
 use crate::config::{Config, Engine, Language};
 use crate::controller::{Cmd, Handle, Phase, Source};
+#[cfg(feature = "local")]
 use crate::download::{Job, Plan, Stage};
 use crate::theme::*;
 use crate::{audio, cloud, config, controller, focus, theme, windows};
@@ -18,7 +21,7 @@ pub fn run() -> eframe::Result {
         return Ok(());
     };
     eframe::run_native(
-        "fi-whisper",
+        config::APP_NAME,
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_inner_size([620.0, 338.0])
@@ -59,12 +62,19 @@ struct App {
     config_path: Option<PathBuf>,
     config_error: String,
     engine: Engine,
+    #[cfg(feature = "local")]
     asr: Option<PathBuf>,
+    #[cfg(feature = "local")]
     qwen: Option<PathBuf>,
+    #[cfg(feature = "local")]
     qwen17: Option<PathBuf>,
+    #[cfg(feature = "local")]
     vad: Option<PathBuf>,
+    #[cfg(feature = "local")]
     model_valid: [bool; 4],
+    #[cfg(feature = "local")]
     download: Option<Job>,
+    #[cfg(feature = "local")]
     saved_bytes: u64,
     mics: Vec<audio::Mic>,
     default_mic: Option<String>,
@@ -110,7 +120,12 @@ impl App {
 
         let config_path = config::config_path();
         let (config, config_error) = match config_path.as_deref().map(config::load) {
-            Some(Ok(Some(c))) => (c, String::new()),
+            Some(Ok(Some(mut c))) => {
+                if !cfg!(feature = "local") && !c.engine.is_cloud() {
+                    c.engine = Engine::default();
+                }
+                (c, String::new())
+            }
             Some(Ok(None)) => (Config::default(), String::new()),
             Some(Err(e)) => (Config::default(), e),
             None => (
@@ -155,7 +170,9 @@ impl App {
             focus_error: String::new(),
             screen_power_error: false,
             cloud_usage: None,
-            settings_open: false,
+            settings_open: !cfg!(feature = "local")
+                && config.google.project.is_empty()
+                && config.engine == Engine::GoogleChirp3,
             view_changed: None,
             icons: theme::Icons::load(&cc.egui_ctx),
             window,
@@ -163,21 +180,25 @@ impl App {
             start_in_tray,
             trim_at: None,
             engine: config.engine,
+            #[cfg(feature = "local")]
             asr: config.asr_model.clone().or_else(|| {
                 (!config.engine.is_cloud())
                     .then(|| config::default_model(config::ASR_DIR, config::ASR_FILE))
                     .flatten()
             }),
+            #[cfg(feature = "local")]
             qwen: config.qwen_model.clone().or_else(|| {
                 (!config.engine.is_cloud())
                     .then(|| config::default_model_dir(config::QWEN_DIR))
                     .flatten()
             }),
+            #[cfg(feature = "local")]
             qwen17: config.qwen17_model.clone().or_else(|| {
                 (!config.engine.is_cloud())
                     .then(|| config::default_model_dir(config::QWEN17_DIR))
                     .flatten()
             }),
+            #[cfg(feature = "local")]
             vad: config.vad_model.clone().or_else(|| {
                 (!config.engine.is_cloud())
                     .then(|| config::default_model(config::VAD_DIR, config::VAD_FILE))
@@ -185,8 +206,11 @@ impl App {
             }),
             vocabulary_draft: None,
             shortcut_input: config.shortcut.clone(),
+            #[cfg(feature = "local")]
             model_valid: [false; 4],
+            #[cfg(feature = "local")]
             download: None,
+            #[cfg(feature = "local")]
             saved_bytes: 0,
             config,
             config_path,
@@ -221,6 +245,7 @@ impl App {
             Err(e) => app.tray_error = e,
         }
         app.refresh_mics();
+        #[cfg(feature = "local")]
         if !app.engine.is_cloud() {
             app.refresh_models();
             app.settings_open = !app.model_valid[app.engine as usize] || !app.model_valid[3];
@@ -233,7 +258,10 @@ impl App {
         }
         if app.engine.is_cloud() {
             app.activate_cloud();
-        } else if !app.settings_open
+        }
+        #[cfg(feature = "local")]
+        if !app.engine.is_cloud()
+            && !app.settings_open
             && let (Some(asr), Some(vad)) = (app.selected_asr(), app.vad.clone())
         {
             app.core.send(Cmd::Load {
@@ -245,6 +273,7 @@ impl App {
         Ok(app)
     }
 
+    #[cfg(feature = "local")]
     fn selected_asr(&self) -> Option<PathBuf> {
         match self.engine {
             Engine::Whisper => self.asr.clone(),
@@ -254,6 +283,7 @@ impl App {
         }
     }
 
+    #[cfg(feature = "local")]
     fn asr_path_mut(&mut self, engine: Engine) -> (&mut Option<PathBuf>, &mut bool) {
         let path = match engine {
             Engine::Whisper => &mut self.asr,
@@ -266,6 +296,7 @@ impl App {
         (path, &mut self.model_valid[engine as usize])
     }
 
+    #[cfg(feature = "local")]
     fn refresh_models(&mut self) {
         if self.asr.is_none() {
             self.asr = config::default_model(config::ASR_DIR, config::ASR_FILE);
@@ -294,6 +325,7 @@ impl App {
         self.saved_bytes = self.plan().saved();
     }
 
+    #[cfg(feature = "local")]
     fn plan(&self) -> Plan {
         Plan {
             engine: self.engine,
@@ -526,7 +558,7 @@ impl App {
                 semibold(18.0),
                 ON_ACCENT,
             );
-            ui.label(RichText::new("fi-whisper").font(semibold(23.0)).color(TEXT));
+            ui.label(RichText::new(config::APP_NAME).font(semibold(23.0)).color(TEXT));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 if window_badge(ui, &self.icons.close, DANGER, t("Tutup", "Close")) {
@@ -1140,6 +1172,7 @@ impl App {
         }
     }
 
+    #[cfg(feature = "local")]
     fn load_selected(&mut self, asr: PathBuf, vad: PathBuf) {
         self.config.engine = self.engine;
         match self.engine {
@@ -1157,12 +1190,18 @@ impl App {
         });
     }
 
+    #[cfg(not(feature = "local"))]
+    fn downloading(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "local")]
     fn downloading(&self) -> bool {
         self.download
             .as_ref()
             .is_some_and(|j| !matches!(j.progress.borrow().stage, Stage::Paused | Stage::Failed(..)))
     }
 
+    #[cfg(feature = "local")]
     fn poll_download(&mut self, ctx: &egui::Context) {
         let Some(job) = &self.download else { return };
         let stage = job.progress.borrow().stage;
@@ -1189,6 +1228,7 @@ impl App {
         }
     }
 
+    #[cfg(feature = "local")]
     fn download_controls(&mut self, ui: &mut Ui, english: bool) {
         let t = |id, en| if english { en } else { id };
         let plan = self.plan();
@@ -1293,9 +1333,9 @@ impl App {
     fn model_card(&mut self, ui: &mut Ui) {
         let english = self.config.language == Language::English;
         let t = |id, en| if english { en } else { id };
-        let (phase, diagnostics, loaded, load_time) = {
+        let (phase, diagnostics) = {
             let st = self.core.status();
-            (st.phase, st.diagnostics.clone(), st.loaded.clone(), st.load_time)
+            (st.phase, st.diagnostics.clone())
         };
         ui.horizontal(|ui| {
             ui.set_min_height(26.0);
@@ -1316,7 +1356,7 @@ impl App {
             field_label(ui, t("Mesin ASR", "ASR engine"));
             let previous = self.engine;
             let active = self.downloading();
-            let response = ui
+            let _response = ui
                 .add_enabled_ui(!active, |ui| {
                     combo(
                         ui,
@@ -1333,7 +1373,10 @@ impl App {
                 })
                 .inner;
             if previous != self.engine {
-                self.download = None;
+                #[cfg(feature = "local")]
+                {
+                    self.download = None;
+                }
                 self.form_changed = Some((std::time::Instant::now(), ui.ctx().content_rect().height()));
             }
             let slide = flash_amount(ui, self.form_changed.map(|v| v.0), 0.30);
@@ -1351,82 +1394,89 @@ impl App {
                     } else {
                         self.cloud_settings(ui);
                     }
-                    return;
                 }
-                if (response.clicked() || previous != self.engine) && !active {
-                    self.refresh_models();
-                }
-                if previous != self.engine {
-                    self.config.engine = self.engine;
-                    self.save_config();
-                    self.core.send(Cmd::Load {
-                        engine: self.engine,
-                        asr: self.selected_asr().unwrap_or_default(),
-                        vad: self.vad.clone().unwrap_or_default(),
-                    });
-                }
-                let engine = self.engine;
-                let (label, pick) = if engine.is_qwen() {
-                    (t("Folder model", "Model folder"), Pick::Folder)
-                } else {
-                    (t("File model ASR", "ASR model file"), Pick::GgmlFile)
-                };
-                let old = self.model_valid;
-                ui.add_enabled_ui(!active, |ui| {
-                    let (path, valid) = self.asr_path_mut(engine);
-                    model_field(ui, label, pick, engine.default_name(), path, valid, english);
-                    model_field(
-                        ui,
-                        "VAD (Silero)",
-                        Pick::GgmlFile,
-                        &format!(r"{}\{}", config::VAD_DIR, config::VAD_FILE),
-                        &mut self.vad,
-                        &mut self.model_valid[3],
-                        english,
-                    );
-                });
-                if old != self.model_valid {
-                    self.download = None;
-                    self.saved_bytes = self.plan().saved();
-                }
-                if self.plan().total() > 0 {
-                    self.download_controls(ui, english);
-                    return;
-                }
-                let selected = self.selected_asr();
-                let same = loaded.as_ref().is_some_and(|(e, a, v)| {
-                    *e == self.engine && Some(a) == selected.as_ref() && Some(v) == self.vad.as_ref()
-                });
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    let button_width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
-                    let label = if same {
-                        t("Muat ulang", "Reload")
-                    } else {
-                        t("Muat model", "Load model")
+                #[cfg(feature = "local")]
+                if !self.engine.is_cloud() {
+                    let (loaded, load_time) = {
+                        let st = self.core.status();
+                        (st.loaded.clone(), st.load_time)
                     };
-                    if action_button(ui, selected.is_some() && self.vad.is_some(), !same, button_width, label).clicked()
-                        && let (Some(asr), Some(vad)) = (selected.clone(), self.vad.clone())
-                    {
+                    if (_response.clicked() || previous != self.engine) && !active {
                         self.refresh_models();
-                        self.load_selected(asr, vad);
                     }
-                    if action_button(ui, true, false, button_width, t("Kosakata", "Vocabulary")).clicked() {
-                        self.vocabulary_draft = Some(self.config.vocabulary.as_str().to_owned());
+                    if previous != self.engine {
+                        self.config.engine = self.engine;
+                        self.save_config();
+                        self.core.send(Cmd::Load {
+                            engine: self.engine,
+                            asr: self.selected_asr().unwrap_or_default(),
+                            vad: self.vad.clone().unwrap_or_default(),
+                        });
                     }
-                });
-                if phase == Phase::Loading {
-                    ui.label(RichText::new(t("Memuat…", "Loading…")).small().color(SECONDARY));
-                } else if let (true, Some(t)) = (same, load_time) {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} {:.1} s",
-                            if english { "Loaded in" } else { "Dimuat" },
-                            t.as_secs_f32()
-                        ))
-                        .small()
-                        .color(SECONDARY),
-                    );
+                    let engine = self.engine;
+                    let (label, pick) = if engine.is_qwen() {
+                        (t("Folder model", "Model folder"), Pick::Folder)
+                    } else {
+                        (t("File model ASR", "ASR model file"), Pick::GgmlFile)
+                    };
+                    let old = self.model_valid;
+                    ui.add_enabled_ui(!active, |ui| {
+                        let (path, valid) = self.asr_path_mut(engine);
+                        model_field(ui, label, pick, engine.default_name(), path, valid, english);
+                        model_field(
+                            ui,
+                            "VAD (Silero)",
+                            Pick::GgmlFile,
+                            &format!(r"{}\{}", config::VAD_DIR, config::VAD_FILE),
+                            &mut self.vad,
+                            &mut self.model_valid[3],
+                            english,
+                        );
+                    });
+                    if old != self.model_valid {
+                        self.download = None;
+                        self.saved_bytes = self.plan().saved();
+                    }
+                    if self.plan().total() > 0 {
+                        self.download_controls(ui, english);
+                        return;
+                    }
+                    let selected = self.selected_asr();
+                    let same = loaded.as_ref().is_some_and(|(e, a, v)| {
+                        *e == self.engine && Some(a) == selected.as_ref() && Some(v) == self.vad.as_ref()
+                    });
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        let button_width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+                        let label = if same {
+                            t("Muat ulang", "Reload")
+                        } else {
+                            t("Muat model", "Load model")
+                        };
+                        if action_button(ui, selected.is_some() && self.vad.is_some(), !same, button_width, label)
+                            .clicked()
+                            && let (Some(asr), Some(vad)) = (selected.clone(), self.vad.clone())
+                        {
+                            self.refresh_models();
+                            self.load_selected(asr, vad);
+                        }
+                        if action_button(ui, true, false, button_width, t("Kosakata", "Vocabulary")).clicked() {
+                            self.vocabulary_draft = Some(self.config.vocabulary.as_str().to_owned());
+                        }
+                    });
+                    if phase == Phase::Loading {
+                        ui.label(RichText::new(t("Memuat…", "Loading…")).small().color(SECONDARY));
+                    } else if let (true, Some(t)) = (same, load_time) {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {:.1} s",
+                                if english { "Loaded in" } else { "Dimuat" },
+                                t.as_secs_f32()
+                            ))
+                            .small()
+                            .color(SECONDARY),
+                        );
+                    }
                 }
             });
         });
@@ -1664,7 +1714,10 @@ impl App {
             )
             .clicked()
             {
-                self.download = None;
+                #[cfg(feature = "local")]
+                {
+                    self.download = None;
+                }
                 self.config = Config::default();
                 self.configure_focus(ui.ctx());
                 self.engine = self.config.engine;
@@ -1673,6 +1726,7 @@ impl App {
                 self.shortcut_input = self.config.shortcut.clone();
                 self.apply_shortcut();
                 self.refresh_mics();
+                #[cfg(feature = "local")]
                 self.refresh_models();
                 self.push_settings();
             }
@@ -1960,6 +2014,7 @@ fn drag_header(ui: &mut Ui) {
     }
 }
 
+#[cfg(feature = "local")]
 fn file_name(path: &Path) -> String {
     path.file_name()
         .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
@@ -2129,12 +2184,14 @@ fn dictation_feedback(ui: &mut Ui, phase: Phase, meter: Meter, notice: Option<&s
     }
 }
 
+#[cfg(feature = "local")]
 #[derive(Clone, Copy)]
 enum Pick {
     GgmlFile,
     Folder,
 }
 
+#[cfg(feature = "local")]
 fn model_field(
     ui: &mut Ui,
     label: &str,
@@ -2223,6 +2280,7 @@ fn model_field(
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(feature = "local")]
         self.poll_download(ctx);
         if self.window.open_requested.swap(false, Ordering::SeqCst) {
             let hwnd = self.window.hwnd.load(Ordering::SeqCst);
@@ -2611,6 +2669,7 @@ mod meter_tests {
         assert_eq!(meter_fraction(1.0), 1.0);
     }
 
+    #[cfg(feature = "local")]
     #[test]
     fn layout_constraints_and_card_expansion() {
         use super::{Phase, Pick, dictation_expanded, main_row_layout, model_field};

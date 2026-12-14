@@ -1,3 +1,4 @@
+use crate::config::{APP_ID, APP_NAME};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,7 +46,9 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-const ACTIVATE_EVENT: &str = "Local\\fi-whisper.activate";
+fn activation_event() -> Vec<u16> {
+    wide(&format!("Local\\{APP_ID}.activate"))
+}
 
 pub struct InstanceGuard(HANDLE, HANDLE);
 
@@ -57,9 +60,9 @@ impl Drop for InstanceGuard {
 }
 
 pub fn single_instance() -> Option<InstanceGuard> {
-    let event_name = wide(ACTIVATE_EVENT);
+    let event_name = activation_event();
     let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, event_name.as_ptr()) };
-    let name = wide("Local\\fi-whisper.single-instance");
+    let name = wide(&format!("Local\\{APP_ID}.single-instance"));
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     if handle.is_null() {
         return Some(InstanceGuard(handle, event));
@@ -80,7 +83,7 @@ pub struct Activation {
 
 impl Activation {
     pub fn new(on_open: impl Fn() + Send + 'static) -> Option<Self> {
-        let name = wide(ACTIVATE_EVENT);
+        let name = activation_event();
         let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
         if event.is_null() {
             return None;
@@ -592,14 +595,14 @@ fn tray_event(e: TrayIconEvent) {
 }
 
 pub fn create_tray(on_action: impl Fn(TrayAction) + Send + Sync + 'static) -> Result<Tray, String> {
-    let open = MenuItem::new("Buka fi-whisper", true, None);
+    let open = MenuItem::new(format!("Buka {APP_NAME}"), true, None);
     let cancel = MenuItem::new("Batalkan rekaman/proses", true, None);
     let quit = MenuItem::new("Keluar", true, None);
     let ids: [MenuId; 3] = [open.id().clone(), cancel.id().clone(), quit.id().clone()];
     let menu =
         Menu::with_items(&[&open, &cancel, &PredefinedMenuItem::separator(), &quit]).map_err(|e| e.to_string())?;
     let icon = TrayIconBuilder::new()
-        .with_tooltip("fi-whisper")
+        .with_tooltip(APP_NAME)
         .with_icon(tray_icon_image()?)
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
@@ -658,14 +661,14 @@ pub fn set_auto_startup(enabled: bool) -> Result<(), String> {
         let result = if enabled {
             RegSetValueExW(
                 key,
-                wide("fi-whisper").as_ptr(),
+                wide(APP_ID).as_ptr(),
                 0,
                 REG_SZ,
                 command.as_ptr().cast(),
                 (command.len() * 2) as u32,
             )
         } else {
-            RegDeleteValueW(key, wide("fi-whisper").as_ptr())
+            RegDeleteValueW(key, wide(APP_ID).as_ptr())
         };
         RegCloseKey(key);
         result
@@ -679,10 +682,11 @@ pub fn set_auto_startup(enabled: bool) -> Result<(), String> {
 
 impl Tray {
     pub fn set_english(&self, english: bool) {
+        let open = format!("{} {APP_NAME}", if english { "Open" } else { "Buka" });
         let labels = if english {
-            ["Open fi-whisper", "Cancel recording/processing", "Quit"]
+            [open.as_str(), "Cancel recording/processing", "Quit"]
         } else {
-            ["Buka fi-whisper", "Batalkan rekaman/proses", "Keluar"]
+            [open.as_str(), "Batalkan rekaman/proses", "Keluar"]
         };
         for (item, label) in self.items.iter().zip(labels) {
             item.set_text(label);
