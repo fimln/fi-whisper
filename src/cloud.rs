@@ -683,6 +683,45 @@ mod tests {
         assert!(deepseek_status(413).contains("8 MiB"));
     }
     #[test]
+    #[ignore = "Memakai kuota DeepSeek dengan FI_WHISPER_TEST_DEEPSEEK=1"]
+    fn deepseek_paid_fleurs() {
+        assert_eq!(std::env::var("FI_WHISPER_TEST_DEEPSEEK").as_deref(), Ok("1"));
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/fleurs-id/manifest.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        let mut errors = 0;
+        let mut count = 0;
+        for sample in manifest["samples"].as_array().unwrap() {
+            let audio = samples(sample["file"].as_str().unwrap());
+            let before = usage_seconds(DEEPSEEK_USAGE_KEY).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut session = Session::start_deepseek(DeepSeekConfig::default(), move |result| {
+                tx.send(result).unwrap();
+            })
+            .unwrap();
+            for chunk in crate::audio::fixture_pcm(&audio, 16000) {
+                session.audio.as_ref().unwrap().try_send(chunk).unwrap();
+            }
+            session.finish();
+            let text = rx.recv_timeout(Duration::from_secs(45)).unwrap().unwrap();
+            assert!(!text.trim().is_empty());
+            let reference = words(sample["reference"].as_str().unwrap());
+            errors += distance(&reference, &words(&text));
+            count += reference.len();
+            assert_eq!(
+                usage_seconds(DEEPSEEK_USAGE_KEY).unwrap() - before,
+                audio.len().div_ceil(16000) as u64
+            );
+        }
+        eprintln!(
+            "DeepSeek WER={:.2}% ({errors}/{count})",
+            100.0 * errors as f64 / count as f64
+        );
+    }
+
+    #[test]
     #[ignore = "ADC dan FI_WHISPER_TEST_PROJECT diperlukan; memakai kuota Google"]
     fn cloud_functional() {
         let c = settings();

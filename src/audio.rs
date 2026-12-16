@@ -12,7 +12,23 @@ use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerf
 pub const RATE: u32 = 16_000;
 pub const LIMIT: Duration = Duration::from_secs(120);
 const DRAIN_EVERY: Duration = Duration::from_millis(20);
-const STOP_GRACE: Duration = Duration::from_millis(500);
+const MAX_TAIL_NS: u64 = 240_000_000;
+const QUIET_NS: u64 = 60_000_000;
+const STOP_GRACE: Duration = Duration::from_nanos(MAX_TAIL_NS + 500_000_000);
+
+#[derive(Default)]
+pub struct Meter {
+    peak: AtomicU32,
+    pub ready: AtomicBool,
+}
+
+fn mic_ready(bluetooth: bool, power: f32, elapsed: u64) -> bool {
+    !bluetooth || power >= 1e-7 || elapsed >= 2_500_000_000
+}
+
+fn tail_end(stop: u64, active_until: u64) -> u64 {
+    stop.max(active_until).min(stop.saturating_add(MAX_TAIL_NS))
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mic {
@@ -61,7 +77,7 @@ enum Signal {
 
 pub struct Capture {
     signal: mpsc::Sender<Signal>,
-    pub level: Arc<AtomicU32>,
+    pub level: Arc<Meter>,
     timeline: Arc<CaptureTimeline>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -105,7 +121,7 @@ fn start_inner(
 ) -> Result<Capture, String> {
     let (signal, signal_rx) = mpsc::channel();
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-    let level = Arc::new(AtomicU32::new(0));
+    let level = Arc::new(Meter::default());
     let thread_level = Arc::clone(&level);
     let timeline = Arc::new(CaptureTimeline::new());
     let thread_timeline = Arc::clone(&timeline);
@@ -182,7 +198,7 @@ impl CaptureTimeline {
 struct Shared {
     overflow: AtomicBool,
     invalid_timestamp: AtomicBool,
-    level: Arc<AtomicU32>,
+    level: Arc<Meter>,
     error: Mutex<Option<String>>,
     timeline: Arc<CaptureTimeline>,
 }
@@ -191,7 +207,7 @@ fn capture_thread(
     mic: Option<String>,
     signal: mpsc::Receiver<Signal>,
     ready: mpsc::SyncSender<Result<(), String>>,
-    level: Arc<AtomicU32>,
+    level: Arc<Meter>,
     timeline: Arc<CaptureTimeline>,
     sink: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
     on_end: impl FnOnce(CaptureEnd),
@@ -229,7 +245,7 @@ fn capture_thread(
         let signal = signal.recv_timeout(DRAIN_EVERY);
         if matches!(signal, Ok(Signal::Cancel) | Err(RecvTimeoutError::Disconnected)) {
             drop(stream);
-            shared.level.store(0, Ordering::Relaxed);
+            shared.level.peak.store(0, Ordering::Relaxed);
             on_end(CaptureEnd::Cancelled);
             return;
         }
@@ -260,7 +276,7 @@ fn capture_thread(
     };
     let _ = stream.pause();
     drop(stream);
-    shared.level.store(0, Ordering::Relaxed);
+    shared.level.peak.store(0, Ordering::Relaxed);
     let end = capture_error(&shared).map_or(end, Err);
     let hit_limit = match end {
         Ok(hit) => hit,
@@ -366,6 +382,59 @@ fn open(mic: Option<String>, shared: Arc<Shared>) -> Result<(cpal::Stream, rtrb:
     Ok((stream, consumer, config.sample_rate))
 }
 
+struct MicInput {
+    rate: u32,
+    channels: usize,
+    bluetooth: bool,
+    first_audio: Option<u64>,
+    active_until: u64,
+}
+
+impl MicInput {
+    fn push<T: Sample>(&mut self, data: &[T], start: u64, producer: &mut rtrb::Producer<f32>, shared: &Shared)
+    where
+        f32: FromSample<T>,
+    {
+        if shared.timeline.reached.load(Ordering::Relaxed) {
+            return;
+        }
+        let rate = self.rate;
+        let channels = self.channels;
+        let mut offset = 0usize;
+        while offset < data.len() / channels {
+            let at = start + offset as u64 * 1_000_000_000 / u64::from(rate);
+            let frames = (data.len() / channels - offset).min((rate / 100).max(1) as usize);
+            let stop = shared.timeline.stop_ns.load(Ordering::SeqCst);
+            let deadline = tail_end(stop, self.active_until);
+            let keep = shared.timeline.frames_before_stop(at, frames, rate, deadline);
+            if keep == 0 {
+                shared.timeline.reached.store(true, Ordering::Release);
+                break;
+            }
+            let power = push_frames(
+                &data[offset * channels..(offset + keep) * channels],
+                channels,
+                producer,
+                &shared.overflow,
+                &shared.level.peak,
+            );
+            let elapsed = at.saturating_sub(*self.first_audio.get_or_insert(at));
+            if mic_ready(self.bluetooth, power, elapsed) {
+                shared.level.ready.store(true, Ordering::Relaxed);
+            }
+            offset += keep;
+            let end = start + offset as u64 * 1_000_000_000 / u64::from(rate);
+            if power >= 1e-4 {
+                self.active_until = end + QUIET_NS;
+            }
+            if end >= tail_end(stop, self.active_until) {
+                shared.timeline.reached.store(true, Ordering::Release);
+                break;
+            }
+        }
+    }
+}
+
 fn build<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
@@ -379,6 +448,16 @@ where
     let channels = config.channels as usize;
     let errors = Arc::clone(&shared);
     let rate = config.sample_rate;
+    let bluetooth = device
+        .description()
+        .is_ok_and(|d| d.interface_type() == cpal::InterfaceType::Bluetooth);
+    let mut input = MicInput {
+        rate,
+        channels,
+        bluetooth,
+        first_audio: None,
+        active_until: 0,
+    };
     device
         .build_input_stream(
             *config,
@@ -389,20 +468,7 @@ where
                     shared.invalid_timestamp.store(true, Ordering::Relaxed);
                     return;
                 };
-                let frames = data.len() / channels;
-                let stop = shared.timeline.stop_ns.load(Ordering::SeqCst);
-                let keep = shared.timeline.frames_before_stop(start, frames, rate, stop);
-                push_frames(
-                    &data[..keep * channels],
-                    channels,
-                    &mut producer,
-                    &shared.overflow,
-                    &shared.level,
-                );
-                let end = start + frames as u64 * 1_000_000_000 / u64::from(rate);
-                if end >= stop {
-                    shared.timeline.reached.store(true, Ordering::Release);
-                }
+                input.push(data, start, &mut producer, &shared);
             },
             move |e: cpal::Error| {
                 if let Ok(mut slot) = errors.error.lock() {
@@ -432,17 +498,20 @@ fn push_frames<T>(
     producer: &mut rtrb::Producer<f32>,
     overflow: &AtomicBool,
     level: &AtomicU32,
-) where
+) -> f32
+where
     T: Sample,
     f32: FromSample<T>,
 {
     let mut peak = 0.0f32;
+    let mut energy = 0.0;
     let frames = data.chunks_exact(channels);
     let count = frames.len();
     let mono_frames = frames.map(|frame| {
         let sum: f32 = frame.iter().map(|s| f32::from_sample(*s)).sum();
         let mono = sum / channels as f32;
         peak = peak.max(mono.abs());
+        energy += mono * mono;
         mono
     });
     if let Ok(chunk) = producer.write_chunk_uninit(count) {
@@ -451,15 +520,16 @@ fn push_frames<T>(
         for mono in mono_frames {
             if producer.push(mono).is_err() {
                 overflow.store(true, Ordering::Relaxed);
-                return;
+                return 0.0;
             }
         }
     }
     level.fetch_max(peak.min(1.0).to_bits(), Ordering::Relaxed);
+    energy / count.max(1) as f32
 }
 
-pub fn take_level(level: &AtomicU32) -> f32 {
-    f32::from_bits(level.swap(0, Ordering::Relaxed))
+pub fn take_level(level: &Meter) -> f32 {
+    f32::from_bits(level.peak.swap(0, Ordering::Relaxed))
 }
 
 pub fn resample(samples: Vec<f32>, rate: u32) -> Result<Vec<f32>, String> {
@@ -518,7 +588,7 @@ mod tests {
             };
             assert!(stopped.elapsed() < Duration::from_secs(1));
             assert!(recording.samples.is_empty());
-            assert!(recording.captured <= elapsed + Duration::from_millis(50));
+            assert!(recording.captured <= elapsed + Duration::from_nanos(MAX_TAIL_NS) + Duration::from_millis(50));
             let mut bytes = 0;
             while let Ok(chunk) = pcm.try_recv() {
                 bytes += chunk.len();
@@ -549,7 +619,7 @@ mod tests {
         let thread_done = Arc::clone(&done);
         let capture = Capture {
             signal,
-            level: Arc::new(AtomicU32::new(0)),
+            level: Arc::new(Meter::default()),
             timeline: Arc::new(CaptureTimeline::new()),
             thread: Some(thread::spawn(move || {
                 assert!(matches!(rx.recv().unwrap(), Signal::Cancel));
@@ -601,14 +671,56 @@ mod tests {
     }
 
     #[test]
-    fn final_capture_errors_are_not_success() {
-        let shared = Shared {
+    fn mic_readiness_and_bounded_tail() {
+        assert!(mic_ready(false, 0.0, 0));
+        assert!(!mic_ready(true, 1e-9, 1_000_000_000));
+        assert!(mic_ready(true, 1e-5, 1_000_000_000));
+        assert!(mic_ready(true, 0.0, 2_500_000_000));
+        let stop = 1_000_000_000;
+        assert_eq!(tail_end(u64::MAX, 0), u64::MAX);
+        assert_eq!(tail_end(stop, 0), stop);
+        assert_eq!(tail_end(stop, stop + QUIET_NS), stop + QUIET_NS);
+        assert_eq!(tail_end(stop, stop * 2), stop + MAX_TAIL_NS);
+    }
+
+    fn test_shared() -> Shared {
+        Shared {
             overflow: AtomicBool::new(false),
             invalid_timestamp: AtomicBool::new(false),
-            level: Arc::new(AtomicU32::new(0)),
+            level: Arc::new(Meter::default()),
             error: Mutex::new(None),
             timeline: Arc::new(CaptureTimeline::new()),
-        };
+        }
+    }
+
+    #[test]
+    fn released_audio_preserves_active_tail_and_stops_before_next_phrase() {
+        for (speech_end, expected) in [(0, 105), (105, 170), (150, 210), (500, 345)] {
+            let shared = test_shared();
+            shared.timeline.stop_ns.store(105_000_000, Ordering::SeqCst);
+            let mut mic = MicInput {
+                rate: RATE,
+                channels: 1,
+                bluetooth: false,
+                first_audio: None,
+                active_until: 0,
+            };
+            let (mut producer, consumer) = rtrb::RingBuffer::new(8000);
+            let mut audio = vec![0.0f32; 8000];
+            audio[..speech_end * 16].fill(0.2);
+            audio[400 * 16..].fill(0.2);
+            for (i, data) in audio.chunks(1600).enumerate() {
+                mic.push(data, i as u64 * 100_000_000, &mut producer, &shared);
+            }
+            assert!(shared.level.ready.load(Ordering::Relaxed));
+            assert!(shared.timeline.reached.load(Ordering::Acquire));
+            assert_eq!(consumer.slots(), expected * 16);
+        }
+    }
+
+    #[test]
+    fn final_capture_errors_are_not_success() {
+        let shared = test_shared();
         assert!(capture_error(&shared).is_none());
         *shared.error.lock().unwrap() = Some("device lost".into());
         assert_eq!(capture_error(&shared).as_deref(), Some("device lost"));
@@ -622,8 +734,8 @@ mod tests {
     {
         let (mut p, mut c) = rtrb::RingBuffer::new(capacity);
         let overflow = AtomicBool::new(false);
-        let level = AtomicU32::new(0);
-        push_frames(data, channels, &mut p, &overflow, &level);
+        let level = Meter::default();
+        push_frames(data, channels, &mut p, &overflow, &level.peak);
         let mut out = Vec::new();
         while let Ok(s) = c.pop() {
             out.push(s);

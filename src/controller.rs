@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -43,13 +43,49 @@ pub enum Source {
     Hotkey,
 }
 
+pub(crate) fn replacement_rule(line: &str) -> Option<(&str, &str)> {
+    let (from, to) = line.split_once("=>")?;
+    let (from, to) = (from.trim(), to.trim());
+    (!from.is_empty() && !to.is_empty() && !line.chars().any(char::is_control)).then_some((from, to))
+}
+
+pub(crate) fn replace_phrases(text: String, rules: &str) -> String {
+    if rules.is_empty() {
+        return text;
+    }
+    let mut rules: Vec<_> = rules.lines().filter_map(replacement_rule).collect();
+    rules.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    let mut boundary = true;
+    while let Some(c) = rest.chars().next() {
+        if boundary
+            && let Some((from, to)) = rules.iter().find(|(from, _)| {
+                rest.get(..from.len())
+                    .is_some_and(|part| part.eq_ignore_ascii_case(from))
+                    && !rest[from.len()..].starts_with(word)
+            })
+        {
+            output.push_str(to);
+            rest = &rest[from.len()..];
+            boundary = !from.ends_with(word);
+        } else {
+            output.push(c);
+            rest = &rest[c.len_utf8()..];
+            boundary = !word(c);
+        }
+    }
+    output
+}
+
 pub struct Status {
     pub phase: Phase,
     pub error: String,
     pub note: String,
     pub recording_since: Option<Instant>,
     pub captured: Duration,
-    pub level: Option<Arc<AtomicU32>>,
+    pub level: Option<Arc<audio::Meter>>,
     pub result: String,
     pub result_revision: u64,
     pub result_note: String,
@@ -80,6 +116,7 @@ pub enum Cmd {
         mic: Option<String>,
         hold_to_talk: bool,
         vocabulary: String,
+        replacements: String,
         language: Language,
     },
     ClearResult,
@@ -163,6 +200,7 @@ struct Controller {
     hold_to_talk: bool,
     held_session: Option<u64>,
     vocabulary: String,
+    replacements: String,
     mic: Option<String>,
     language: Language,
     session: u64,
@@ -219,6 +257,7 @@ impl Controller {
             hold_to_talk: false,
             held_session: None,
             vocabulary: String::new(),
+            replacements: String::new(),
             language: Language::Indonesian,
             session: 0,
             capture: None,
@@ -362,11 +401,13 @@ impl Controller {
                 mic,
                 language,
                 vocabulary,
+                replacements,
                 hold_to_talk,
             } => {
                 self.mic = mic;
                 self.hold_to_talk = hold_to_talk;
                 self.vocabulary = vocabulary;
+                self.replacements = replacements;
                 self.language = language;
             }
             Cmd::ClearResult => {
@@ -493,7 +534,6 @@ impl Controller {
         if let Some(since) = st.recording_since.take() {
             st.captured = since.elapsed().min(audio::LIMIT);
         }
-        st.level = None;
     }
 
     fn cancel(&mut self) {
@@ -552,6 +592,7 @@ impl Controller {
         self.stopped_at = None;
         let mut st = self.st();
         st.phase = Phase::Ready;
+        st.level = None;
         st.note = "Proses dibatalkan; hasil tidak dimasukkan.".into();
     }
 
@@ -568,9 +609,9 @@ impl Controller {
                 if st.phase == Phase::Recording {
                     st.phase = Phase::Transcribing;
                     st.recording_since = None;
-                    st.level = None;
                     self.stopped_at = Some(Instant::now());
                 }
+                st.level = None;
                 st.captured = rec.captured;
                 if rec.hit_limit {
                     st.note = "Batas 2 menit tercapai; rekaman diproses.".into();
@@ -710,6 +751,7 @@ impl Controller {
                 st.timing = Some((timing, total));
                 match outcome {
                     Outcome::Text(text) => {
+                        let text = replace_phrases(text, &self.replacements);
                         st.result = text.clone();
                         st.result_revision = st.result_revision.wrapping_add(1);
                         st.note.clear();
@@ -755,6 +797,30 @@ mod tests {
             outcome: Outcome::Text("test".into()),
             timing: Timing::default(),
         }
+    }
+
+    #[test]
+    fn replacements_apply_to_local_and_cloud_results() {
+        let (tx, _rx) = mpsc::channel();
+        let mut c = Controller::new(tx);
+        c.replacements = "test => corrected".into();
+        c.worker_event(finished(c.session));
+        assert_eq!(c.st().result, "corrected");
+        c.handle(Cmd::CloudFinished {
+            session: c.session,
+            result: Ok("Test!".into()),
+        });
+        assert_eq!(c.st().result, "corrected!");
+    }
+
+    #[test]
+    fn replacements_use_whole_phrases_once() {
+        let rules = "fi => F\nfi whisper => fi-whisper\nF => wrong\n=> bad\na =>";
+        assert_eq!(
+            replace_phrases("FI Whisper, fi! Alfi fi_1 éfi a".into(), rules),
+            "fi-whisper, F! Alfi fi_1 éfi a"
+        );
+        assert_eq!(replace_phrases("fi".into(), ""), "fi");
     }
 
     #[test]

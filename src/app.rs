@@ -80,7 +80,7 @@ struct App {
     default_mic: Option<String>,
     mic_error: String,
     shortcut_input: String,
-    vocabulary_draft: Option<String>,
+    vocabulary_draft: Option<(bool, String)>,
     shortcut_error: String,
     hotkeys: Option<windows::Hotkeys>,
     tray: Option<windows::Tray>,
@@ -360,6 +360,7 @@ impl App {
             language: self.config.language,
             hold_to_talk: self.config.hold_to_talk,
             vocabulary: self.config.vocabulary.as_str().to_owned(),
+            replacements: self.config.replacements.as_str().to_owned(),
         });
     }
 
@@ -544,7 +545,12 @@ impl App {
         let t = |id, en| if english { en } else { id };
         let (phase, cpu, loaded) = {
             let st = self.core.status();
-            (st.phase, st.backend.starts_with("CPU"), st.loaded.as_ref().map(|l| l.0))
+            let phase = match (st.phase, &st.level) {
+                (Phase::Recording, Some(m)) if !m.ready.load(Ordering::Relaxed) => Phase::Starting,
+                (Phase::Transcribing, Some(_)) => Phase::Recording,
+                _ => st.phase,
+            };
+            (phase, st.backend.starts_with("CPU"), st.loaded.as_ref().map(|l| l.0))
         };
         drag_header(ui);
         ui.horizontal(|ui| {
@@ -689,15 +695,28 @@ impl App {
     fn vocabulary_dialog(&mut self, ctx: &egui::Context) {
         let english = self.config.language == Language::English;
         let t = |id, en| if english { en } else { id };
-        let Some(draft) = &mut self.vocabulary_draft else {
+        let Some((replacements, draft)) = &mut self.vocabulary_draft else {
             return;
         };
         let mut save = false;
         let dialog = egui::Modal::new(egui::Id::unique("vocabulary-dialog")).show(ctx, |ui| {
             ui.set_width(310.0);
-            title(ui, t("Kosakata", "Vocabulary"));
+            title(
+                ui,
+                if *replacements {
+                    t("Koreksi teks", "Text replacements")
+                } else {
+                    t("Kosakata", "Vocabulary")
+                },
+            );
             let limit = config::VOCABULARY_LIMIT;
-            ui.label(if english {
+            ui.label(if *replacements {
+                if english {
+                    format!("One rule per line, up to {limit} characters. Example: deep seek => DeepSeek")
+                } else {
+                    format!("Satu aturan per baris, maksimal {limit} karakter. Contoh: deep seek => DeepSeek")
+                }
+            } else if english {
                 format!("Enter names or terms for Whisper and Qwen, one per line (max. {limit} characters).")
             } else {
                 format!("Tulis nama atau istilah untuk Whisper dan Qwen, satu per baris (maks. {limit} karakter).")
@@ -711,7 +730,11 @@ impl App {
                 );
             });
             ui.horizontal(|ui| {
-                if secondary(ui, true, t("Simpan", "Save")).clicked() {
+                let valid = !*replacements
+                    || draft
+                        .lines()
+                        .all(|line| line.trim().is_empty() || controller::replacement_rule(line).is_some());
+                if secondary(ui, valid, t("Simpan", "Save")).clicked() {
                     save = true;
                     ui.close();
                 }
@@ -720,8 +743,12 @@ impl App {
                 }
             });
         });
-        if save {
-            self.config.vocabulary = self.vocabulary_draft.take().unwrap_or_default().into();
+        if save && let Some((replacements, text)) = self.vocabulary_draft.take() {
+            if replacements {
+                self.config.replacements = text.into();
+            } else {
+                self.config.vocabulary = text.into();
+            }
             self.save_config();
             self.push_settings();
         } else if dialog.should_close() {
@@ -973,6 +1000,17 @@ impl App {
             )
             .changed();
         });
+        if action_button(
+            ui,
+            idle,
+            false,
+            ui.available_width(),
+            t("Koreksi teks", "Text replacements"),
+        )
+        .clicked()
+        {
+            self.vocabulary_draft = Some((true, self.config.replacements.as_str().to_owned()));
+        }
         if !self.mic_error.is_empty() {
             ui.label(RichText::new(message(&self.mic_error, english)).small().color(WARN));
         }
@@ -1283,7 +1321,7 @@ impl App {
                 }
             }
             if action_button(ui, true, false, w, t("Kosakata", "Vocabulary")).clicked() {
-                self.vocabulary_draft = Some(self.config.vocabulary.as_str().to_owned());
+                self.vocabulary_draft = Some((false, self.config.vocabulary.as_str().to_owned()));
             }
         });
         ui.horizontal(|ui| {
@@ -1461,7 +1499,7 @@ impl App {
                             self.load_selected(asr, vad);
                         }
                         if action_button(ui, true, false, button_width, t("Kosakata", "Vocabulary")).clicked() {
-                            self.vocabulary_draft = Some(self.config.vocabulary.as_str().to_owned());
+                            self.vocabulary_draft = Some((false, self.config.vocabulary.as_str().to_owned()));
                         }
                     });
                     if phase == Phase::Loading {
